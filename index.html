@@ -443,6 +443,7 @@ const SECTIONS = [
   { id: 'porcobrar', label: 'Facturas por cobrar' },
   { id: 'suppliers', label: 'Proveedores' },
   { id: 'porpagar', label: 'Facturas por pagar' },
+  { id: 'remesa', label: 'Remesa de pagos' },
   { id: 'works', label: 'Obras' },
   { id: 'banks', label: 'Bancos' },
   { id: 'provision', label: 'Previsión' },
@@ -1185,6 +1186,7 @@ function render() {
     case 'porcobrar': return renderPorCobrar();
     case 'suppliers': return renderSuppliers();
     case 'porpagar': return renderPorPagar();
+    case 'remesa': return renderRemesa();
     case 'works': return renderWorks();
     case 'banks': return renderBanks();
     case 'provision': return renderProvision();
@@ -1332,6 +1334,222 @@ function renderPorPagar() {
     printDoc(listDoc('Facturas pendientes de pago' + (filtro ? ' · ' + filtro : ''), ['Nº factura', 'Fecha', 'Forma de pago', 'Vencimiento', 'Situación', 'Importe'], rows, `Total ${fmtMoney(total)} · vencido ${fmtMoney(vencido)} · vence en 7 días ${fmtMoney(semana)}`));
   };
 }
+
+
+// =========================================================
+// REMESA DE PAGOS SANTANDER (transferencias Norma 34-14 + confirming formato Santander)
+// Los dos formatos están calcados de ficheros exportados por Santander Empresas
+// (exportedTransf_20261117 y Remesa_exportada_confirming_20261117): con los mismos datos salen idénticos.
+// El fichero se importa en Santander Empresas → Remesas → Envío y allí se firma.
+// =========================================================
+const RemesaSantander = (() => {
+  const EMPRESA = { cif: 'F04275020', sufijo: '002', nombre: 'HNOS VIZCAINO SCA', ibanCargo: 'ES4800750218410600198586' };
+  const limpiar = txt => String(txt == null ? '' : txt).normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .replace(/[ñÑ]/g, 'N').replace(/[çÇ]/g, 'C').replace(/[^A-Za-z0-9 ,.\-\/&()'+:?]/g, ' ').replace(/\s+/g, ' ').trim().toUpperCase();
+  const sinEsp = s => String(s || '').replace(/\s+/g, '').toUpperCase();
+  const fecha = d => { if (d instanceof Date) { const p = n => String(n).padStart(2, '0'); return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`; } return String(d || '').slice(0, 10).replace(/-/g, ''); };
+  const centimos = n => Math.round(Number(n) * 100);
+  function ibanValido(iban) {
+    const i = sinEsp(iban);
+    if (!/^[A-Z]{2}\d{2}[A-Z0-9]{10,30}$/.test(i) || (i.startsWith('ES') && i.length !== 24)) return false;
+    const n = (i.slice(4) + i.slice(0, 4)).replace(/[A-Z]/g, c => String(c.charCodeAt(0) - 55));
+    let r = 0; for (const ch of n) r = (r * 10 + Number(ch)) % 97; return r === 1;
+  }
+  /* Una fila de N casillas de una letra (como Excel con columnas de ancho 1): cada dato va en sus casillas fijas */
+  function registro(largo, campos) {
+    const a = Array(largo).fill(' ');
+    for (const [ini, len, val, tipo] of campos) {
+      if (val == null || val === '') continue;
+      const s = tipo === 'N' ? String(val).padStart(len, '0').slice(-len) : String(val).slice(0, len).padEnd(len, ' ');
+      for (let k = 0; k < len; k++) a[ini - 1 + k] = s[k];
+    }
+    return a.join('');
+  }
+  const res = (L, nombre, n, tot) => ({ ok: true, texto: L.join('\n') + '\n', nombre, num: n, total: tot / 100 });
+
+  /* Transferencias: Norma 34-14, 600 casillas. pagos: [{proveedor:{nombre, iban, cpPoblacion}, importe, concepto}] */
+  function transferencias(pagos, op = {}) {
+    const id = EMPRESA.cif + EMPRESA.sufijo, L = [];
+    L.push(registro(600, [[1, 2, '01'], [3, 3, 'ORD'], [6, 5, '34145'], [11, 3, '001'], [14, 12, id], [26, 8, fecha(new Date())],
+      [34, 8, fecha(op.fechaEjecucion)], [42, 1, 'A'], [43, 34, EMPRESA.ibanCargo], [77, 1, '0'], [78, 70, EMPRESA.nombre], [288, 2, 'ES']]));
+    L.push(registro(600, [[1, 2, '02'], [3, 3, 'SCT'], [6, 5, '34145'], [11, 12, id]]));
+    let tot = 0;
+    pagos.forEach(p => { const imp = centimos(p.importe); tot += imp;
+      L.push(registro(600, [[1, 2, '03'], [3, 3, 'SCT'], [6, 5, '34145'], [11, 3, '002'], [49, 1, 'A'], [50, 34, sinEsp(p.proveedor.iban)],
+        [84, 11, imp, 'N'], [95, 1, '3'], [107, 70, limpiar(p.proveedor.nombre)], [227, 50, limpiar(p.proveedor.cpPoblacion)],
+        [317, 2, 'ES'], [319, 140, limpiar(p.concepto)], [498, 4, 'CDBL']])); });
+    const n = pagos.length;
+    L.push(registro(600, [[1, 2, '04'], [3, 3, 'SCT'], [6, 17, tot, 'N'], [23, 8, n, 'N'], [31, 10, n + 2, 'N']]));
+    L.push(registro(600, [[1, 2, '99'], [3, 3, 'ORD'], [6, 17, tot, 'N'], [23, 8, n, 'N'], [31, 10, n + 4, 'N']]));
+    return res(L, `transferencias_santander_${fecha(op.fechaEjecucion)}.txt`, n, tot);
+  }
+  /* Confirming: formato propio Santander, 680 casillas. pagos: [{proveedor:{...}, factura, importe, fechaFactura, vencimiento}] */
+  function confirming(pagos, op = {}) {
+    const L = [];
+    L.push(registro(680, [[1, 1, '1'], [2, 19, sinEsp(op.linea)], [21, 25, EMPRESA.cif], [46, 40, EMPRESA.nombre], [86, 8, fecha(new Date())], [110, 3, 'EUR']]));
+    let tot = 0;
+    pagos.forEach(p => { const pr = p.proveedor, imp = centimos(p.importe), vto = fecha(p.vencimiento), nif = sinEsp(pr.cif); tot += imp;
+      L.push(registro(680, [[1, 1, '2'], [17, 1, '1'], [18, 22, nif], [40, 1, /^[0-9XYZKLM]/.test(nif) ? 'F' : 'J'], [41, 90, limpiar(pr.nombre)],
+        [131, 2, 'ES'], [135, 88, limpiar(pr.domicilio)], [223, 25, limpiar(pr.poblacion)], [248, 8, sinEsp(pr.cp)], [256, 25, limpiar(pr.provincia)],
+        [281, 2, pr.telefono ? 'ES' : ''], [283, 28, sinEsp(pr.telefono)], [311, 60, String(pr.email || '').trim()],
+        [371, 1, 'T'], [414, 47, sinEsp(pr.iban)], [461, 3, 'EUR'], [464, 1, 'F'], [465, 15, limpiar(p.factura)], [480, 15, imp, 'N'],
+        [495, 8, fecha(p.fechaFactura)], [503, 8, vto], [556, 1, 'E'], [578, 15, imp, 'N'], [666, 8, vto]])); });
+    L.push(registro(680, [[1, 1, '3'], [2, 6, pagos.length, 'N'], [8, 15, tot, 'N']]));
+    return res(L, `confirming_santander_${op.linea || 'sinlinea'}_${fecha(new Date())}.txt`, pagos.length, tot);
+  }
+  function descargar(r) {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([r.texto], { type: 'text/plain' }));
+    a.download = r.nombre; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }
+  return { EMPRESA, ibanValido, transferencias, confirming, descargar };
+})();
+
+const REM_LINEAS = [['', 'Elegir la línea al importar'], ['CN0F', 'CN0F (…785163) · límite 50.000'], ['DW0S', 'DW0S (…1174153) · límite 150.000'], ['CTNA', 'CTNA (…823138) · límite 30.000']];
+let remSel = {};            /* clave de línea → { on, method, due } */
+let remSupplier = '', remSearch = '', remExec = '', remLinea = '', remJuntar = true;
+const remKey = l => l.invoiceId + '|' + (l.id || 'impl');
+function nextWorkday() { let d = dayjs().add(1, 'day'); while (d.day() === 0 || d.day() === 6) d = d.add(1, 'day'); return d.format('YYYY-MM-DD'); }
+
+/* Facturas de proveedor pendientes y SIN efecto emitido (lo que aún hay que pagar o mandar por confirming) */
+function remesaLines() {
+  return allInLines().filter(l => !l.paid && !l._grpHead && !l.remesa && !effectIssued(l) && num(l.amount) > 0.005 && !['Domiciliado', 'Tarjeta', 'Efectivo'].includes(l.method)).map(l => {
+    const inv = byId(state.invoicesIn, l.invoiceId) || {};
+    return { ...l, invDate: inv.date || '', sup: byId(state.suppliers, l.supplierId) || {} };
+  });
+}
+/* Qué le falta a la ficha del proveedor para cada forma de pago */
+function remFaltan(s, method) {
+  const f = [];
+  if (!RemesaSantander.ibanValido(s.iban)) f.push(s.iban ? 'IBAN incorrecto' : 'IBAN');
+  if (method === 'Confirming') { if (!s.cif) f.push('CIF'); if (!s.street) f.push('domicilio'); if (!s.city) f.push('población'); if (!s.zip) f.push('código postal'); }
+  return f;
+}
+
+function renderRemesa() {
+  if (!remExec) remExec = nextWorkday();
+  const all = remesaLines();
+  all.forEach(l => { const k = remKey(l); if (!remSel[k]) remSel[k] = { on: false, method: l.method === 'Confirming' ? 'Confirming' : l.method === 'Transferencia' ? 'Transferencia' : '', due: isoOk(l.dueDate) ? l.dueDate : '' }; });
+  const supIds = [...new Set(all.map(l => l.supplierId))].sort((a, b) => (byId(state.suppliers, a)?.name || '').localeCompare(byId(state.suppliers, b)?.name || '', 'es'));
+  const q = stripAcc(remSearch).trim();
+  const list = all.filter(l => (!remSupplier || l.supplierId === remSupplier) && (!q || stripAcc(`${l.sup.name || ''} ${l.invoiceNumber || ''}`).includes(q)))
+    .sort((a, b) => (a.sup.name || '').localeCompare(b.sup.name || '', 'es') || ((a.dueDate || '9') < (b.dueDate || '9') ? -1 : 1));
+  const marked = all.filter(l => remSel[remKey(l)].on);
+  const sum = arr => round2(arr.reduce((s, l) => s + num(l.amount), 0));
+  const tr = marked.filter(l => remSel[remKey(l)].method === 'Transferencia'), cf = marked.filter(l => remSel[remKey(l)].method === 'Confirming');
+  const sinForma = marked.filter(l => !remSel[remKey(l)].method);
+  const faltan = marked.map(l => ({ l, f: remFaltan(l.sup, remSel[remKey(l)].method) })).filter(x => x.f.length);
+  const sinVto = cf.filter(l => !isoOk(remSel[remKey(l)].due));
+  const sel = 'padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg);color:var(--ink)';
+  const avisos = [
+    ...sinForma.map(l => `${escapeHtml(l.sup.name || '—')} · fra ${escapeHtml(l.invoiceNumber || '')}: elige Transferencia o Confirming`),
+    ...faltan.map(x => `${escapeHtml(x.l.sup.name || '—')}: falta en su ficha ${x.f.join(', ')} <button class="link-btn" data-remsup="${x.l.supplierId}">Abrir ficha</button>`),
+    ...sinVto.map(l => `${escapeHtml(l.sup.name || '—')} · fra ${escapeHtml(l.invoiceNumber || '')}: falta el vencimiento del confirming`)];
+  const uniq = [...new Set(avisos)];
+  const okTr = tr.length && !tr.some(l => remFaltan(l.sup, 'Transferencia').length) && isoOk(remExec);
+  const okCf = cf.length && !cf.some(l => remFaltan(l.sup, 'Confirming').length || !isoOk(remSel[remKey(l)].due));
+  document.getElementById('main').innerHTML = `
+    <div class="topbar"><div><h1>Remesa de pagos</h1><div class="subtitle">Marca las facturas, elige cómo se pagan y descarga el fichero para importarlo en Santander Empresas → Remesas → Envío</div></div></div>
+    <div class="kpi-row">
+      <div class="kpi"><div class="label">Transferencias marcadas</div><div class="value">${fmtMoney(sum(tr))}</div><div class="sub">${tr.length} factura(s)</div></div>
+      <div class="kpi"><div class="label">Confirming marcados</div><div class="value">${fmtMoney(sum(cf))}</div><div class="sub">${cf.length} factura(s)</div></div>
+      <div class="kpi"><div class="label">Total remesa</div><div class="value" style="color:var(--expense)">${fmtMoney(sum(marked))}</div><div class="sub">${uniq.length ? `<span style="color:var(--expense)">${uniq.length} aviso(s)</span>` : 'sin avisos'}</div></div>
+    </div>
+    <div class="card">
+      <div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-end">
+        <div><div class="muted" style="font-size:12px">Fecha de ejecución de las transferencias</div><input type="date" id="remExec" value="${remExec}" style="${sel}"></div>
+        <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" id="remJuntar" ${remJuntar ? 'checked' : ''}> Una sola transferencia por proveedor</label>
+        <div><div class="muted" style="font-size:12px">Línea de confirming</div><select id="remLinea" style="${sel}">${REM_LINEAS.map(o => `<option value="${o[0]}" ${o[0] === remLinea ? 'selected' : ''}>${o[1]}</option>`).join('')}</select></div>
+        <div style="margin-left:auto;display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-primary" id="remDlTr" ${okTr ? '' : 'disabled'}>Descargar transferencias</button>
+          <button class="btn btn-primary" id="remDlCf" ${okCf ? '' : 'disabled'}>Descargar confirming</button>
+        </div>
+      </div>
+      ${uniq.length ? `<div style="background:var(--warn-bg);border-radius:var(--radius);padding:8px 12px;margin-top:12px;font-size:13px"><strong>Antes de descargar:</strong><ul style="margin:4px 0 0 18px;padding:0">${uniq.map(a => `<li>${a}</li>`).join('')}</ul></div>` : ''}
+    </div>
+    <div class="card">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+        <select id="remSupplier" style="${sel}"><option value="">Todos los proveedores</option>${supIds.map(id => `<option value="${id}" ${id === remSupplier ? 'selected' : ''}>${escapeHtml(byId(state.suppliers, id)?.name || '—')}</option>`).join('')}</select>
+        <input id="remSearch" placeholder="Buscar proveedor o nº de factura…" value="${escapeHtml(remSearch)}" style="flex:1 1 200px;min-width:0;${sel}">
+        <button class="btn" id="remNone">Desmarcar todo</button>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th></th><th>Proveedor</th><th>Nº factura</th><th>Fecha</th><th style="text-align:right">Importe</th><th>Cómo</th><th>Vto. confirming</th><th>Ficha</th></tr></thead>
+        <tbody>
+          ${list.length === 0 ? '<tr><td colspan="8" class="empty">No hay facturas de proveedores pendientes sin efecto emitido.</td></tr>' : ''}
+          ${list.map(l => { const k = remKey(l), s = remSel[k], f = remFaltan(l.sup, s.method || 'Transferencia');
+            return `<tr style="cursor:default;${s.on ? 'font-weight:600' : ''}">
+              <td><input type="checkbox" data-remon="${k}" ${s.on ? 'checked' : ''}></td>
+              <td>${escapeHtml(l.sup.name || '—')}</td><td class="mono">${escapeHtml(l.invoiceNumber || '—')}${l._implicit ? '' : ' <span class="muted">(resto)</span>'}</td>
+              <td class="mono">${fmtDate(l.invDate)}</td><td class="num">${fmtMoney(l.amount)}</td>
+              <td><select data-remmet="${k}" style="padding:4px 6px"><option value="" ${!s.method ? 'selected' : ''}>—</option><option ${s.method === 'Transferencia' ? 'selected' : ''}>Transferencia</option><option ${s.method === 'Confirming' ? 'selected' : ''}>Confirming</option></select></td>
+              <td>${s.method === 'Confirming' ? `<input type="date" data-remdue="${k}" value="${s.due || ''}" style="padding:4px 6px">` : '<span class="muted">—</span>'}</td>
+              <td>${f.length ? `<button class="link-btn" data-remsup="${l.supplierId}" style="color:var(--expense)">Falta ${escapeHtml(f.join(', '))}</button>` : '<span class="pill pill-income">OK</span>'}</td></tr>`; }).join('')}
+        </tbody></table></div>
+      <div class="field-hint" style="margin-top:8px">Salen las facturas pendientes que aún no tienen pagaré ni confirming emitido. «Cómo» viene de la ficha del proveedor (facturas pequeñas: transferencia). El vencimiento propuesto es fecha de factura + plazo de la ficha: revísalo.</div>
+    </div>`;
+  const re = () => renderRemesa();
+  document.getElementById('remExec').onchange = e => { remExec = e.target.value; re(); };
+  document.getElementById('remJuntar').onchange = e => { remJuntar = e.target.checked; };
+  document.getElementById('remLinea').onchange = e => { remLinea = e.target.value; };
+  document.getElementById('remSupplier').onchange = e => { remSupplier = e.target.value; re(); };
+  const se = document.getElementById('remSearch'); se.oninput = () => { remSearch = se.value; const pos = se.selectionStart; re(); const n = document.getElementById('remSearch'); n.focus(); n.setSelectionRange(pos, pos); };
+  document.getElementById('remNone').onclick = () => { Object.values(remSel).forEach(s => s.on = false); re(); };
+  document.querySelectorAll('[data-remon]').forEach(b => b.onchange = () => { remSel[b.dataset.remon].on = b.checked; re(); });
+  document.querySelectorAll('[data-remmet]').forEach(b => b.onchange = () => { remSel[b.dataset.remmet].method = b.value; re(); });
+  document.querySelectorAll('[data-remdue]').forEach(b => b.onchange = () => { remSel[b.dataset.remdue].due = b.value; re(); });
+  document.querySelectorAll('[data-remsup]').forEach(b => b.onclick = () => openEntityModal('supplier', b.dataset.remsup));
+  document.getElementById('remDlTr').onclick = () => remDescargar('Transferencia', tr);
+  document.getElementById('remDlCf').onclick = () => remDescargar('Confirming', cf);
+}
+
+function remDescargar(method, lines) {
+  let r;
+  if (method === 'Transferencia') {
+    const pagos = [];
+    if (remJuntar) {
+      const g = {}; lines.forEach(l => (g[l.supplierId] ||= []).push(l));
+      Object.values(g).forEach(ls => { const s = ls[0].sup; pagos.push({ proveedor: { nombre: s.name, iban: s.iban, cpPoblacion: [s.zip, s.city].filter(Boolean).join(' ') },
+        importe: round2(ls.reduce((t, l) => t + num(l.amount), 0)), concepto: (ls.length > 1 ? 'PAGO FACTURAS ' : 'PAGO FACTURA ') + ls.map(l => l.invoiceNumber).join(' ') }); });
+    } else lines.forEach(l => pagos.push({ proveedor: { nombre: l.sup.name, iban: l.sup.iban, cpPoblacion: [l.sup.zip, l.sup.city].filter(Boolean).join(' ') }, importe: num(l.amount), concepto: 'PAGO FACTURA ' + l.invoiceNumber }));
+    r = RemesaSantander.transferencias(pagos, { fechaEjecucion: remExec });
+  } else {
+    r = RemesaSantander.confirming(lines.map(l => ({ proveedor: { nombre: l.sup.name, cif: l.sup.cif, domicilio: l.sup.street, poblacion: l.sup.city, cp: l.sup.zip, provincia: l.sup.province, telefono: l.sup.phone, email: l.sup.email, iban: l.sup.iban },
+      factura: l.invoiceNumber, importe: num(l.amount), fechaFactura: l.invDate, vencimiento: remSel[remKey(l)].due })), { linea: remLinea });
+  }
+  RemesaSantander.descargar(r);
+  remAskApuntar(method, lines, r);
+}
+
+/* Después de descargar: ¿apuntar en el panel? Solo facturas sin pagos apuntados (las de «resto» se apuntan a mano) */
+function remAskApuntar(method, lines, r) {
+  const simples = lines.filter(l => l._implicit), aMano = lines.filter(l => !l._implicit);
+  const isCf = method === 'Confirming';
+  document.getElementById('modalRoot').innerHTML = `
+    <div class="modal-overlay" id="remOv"><div class="modal" style="max-width:520px">
+      <h3>Fichero descargado</h3>
+      <p style="font-size:13.5px"><strong>${escapeHtml(r.nombre)}</strong>: ${r.num} ${isCf ? 'confirming' : 'transferencia(s)'} por <strong>${fmtMoney(r.total)}</strong>.<br>
+      Impórtalo en Santander Empresas → Remesas → Envío${isCf && !remLinea ? ' (allí eliges la línea)' : ''} y fírmalo.</p>
+      <p style="font-size:13.5px">¿Lo apunto en el panel? ${isCf ? `Cada factura quedará con su confirming emitido por el Santander, con el vencimiento elegido.` : `Cada factura quedará con una transferencia pendiente para el ${fmtDate(remExec)}; la das por pagada al ver el cargo en el extracto.`}</p>
+      ${aMano.length ? `<p class="field-hint" style="font-size:12px">Estas ya tenían pagos apuntados y hay que apuntarlas a mano: ${aMano.map(l => escapeHtml(l.invoiceNumber || '—')).join(', ')}</p>` : ''}
+      <div class="modal-actions"><button class="btn" id="remNo">No, ya lo apunto yo</button><button class="btn btn-primary" id="remSi" ${simples.length ? '' : 'disabled'}>Sí, apuntar ${simples.length}</button></div>
+    </div></div>`;
+  document.getElementById('remNo').onclick = () => { closeModal(); renderRemesa(); };
+  document.getElementById('remSi').onclick = async () => {
+    const hoy = todayISO(), lin = REM_LINEAS.find(o => o[0] === remLinea);
+    try {
+      for (const l of simples) {
+        const base = { invoiceId: l.invoiceId, remesa: r.nombre, amount: round2(num(l.amount)), date: hoy, paid: false, paidDate: '', paidBank: '' };
+        await db.collection('invoiceInPayments').add(isCf
+          ? { ...base, method: 'Confirming', dueDate: remSel[remKey(l)].due, emissionDate: hoy, issuingBank: 'B SANTANDER', note: `Confirming Santander${remLinea ? ' línea ' + lin[0] : ''} · fichero ${r.nombre}` }
+          : { ...base, method: 'Transferencia', dueDate: remExec, note: `Transferencia Santander · fichero ${r.nombre}` });
+        delete remSel[remKey(l)];
+      }
+      showToast('Apuntado en el panel');
+    } catch (e) { console.error(e); showToast('No se pudo apuntar todo: revisa las facturas.'); }
+    closeModal(); renderRemesa();
+  };
+}
+
 
 // ---------- HOJA MENSUAL (estilo Excel con fosforito) ----------
 
@@ -2491,6 +2709,8 @@ function renderSupplierDetail(id) {
         <div class="field"><div class="k">Persona de contacto</div><div class="v">${escapeHtml(s.contactName||'—')}</div></div>
         <div class="field"><div class="k">Teléfono</div><div class="v mono">${escapeHtml(s.phone||'—')}</div></div>
         <div class="field"><div class="k">Email</div><div class="v">${escapeHtml(s.email||'—')}</div></div>
+        <div class="field"><div class="k">IBAN</div><div class="v mono">${s.iban ? escapeHtml(s.iban) + (RemesaSantander.ibanValido(s.iban) ? '' : ' <span style="color:var(--expense)">(incorrecto)</span>') : '—'}</div></div>
+        <div class="field"><div class="k">Domicilio para el banco</div><div class="v">${escapeHtml([s.street, [s.zip, s.city].filter(Boolean).join(' '), s.province].filter(Boolean).join(' · ') || '—')}</div></div>
         <div class="field"><div class="k">Forma de pago</div><div class="v"><span class="pill pill-neutral">${escapeHtml(s.paymentMethod||'—')}</span></div></div>
         <div class="field"><div class="k">Plazo de pago</div><div class="v">${num(s.paymentTermDays)>0?num(s.paymentTermDays)+' días':PROV_TERM+' días <span class="muted">(provisional, sin revisar)</span>'}</div></div>
         ${s.notes?`<div class="field wide"><div class="k">Notas</div><div class="v">${escapeHtml(s.notes)}</div></div>`:''}
@@ -3405,6 +3625,11 @@ const ENTITY_CONFIG = {
       { key:'phone', label:'Teléfono', type:'text' },
       { key:'email', label:'Email', type:'text' },
       { key:'address', label:'Dirección postal (para sobres y cartas): calle, CP y población', type:'textarea' },
+      { key:'iban', label:'IBAN (para transferencias y confirming del Santander)', type:'text' },
+      { key:'street', label:'Domicilio para el banco: calle y número (lo pide el confirming)', type:'text' },
+      { key:'zip', label:'Código postal', type:'text' },
+      { key:'city', label:'Población', type:'text' },
+      { key:'province', label:'Provincia', type:'text' },
       { key:'paymentMethod', label:'Forma de pago', type:'select', options: PAYMENT_METHODS },
       { key:'paymentTermDays', label:'Plazo de pago (días)', type:'number' },
       { key:'notes', label:'Notas', type:'textarea' },
