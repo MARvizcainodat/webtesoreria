@@ -1058,6 +1058,146 @@ function pagareLetterHtml(line) {
     <div class="firma">${e.firmante ? escapeHtml(e.firmante) + '<br>' : ''}${escapeHtml(e.nombre)}</div>
   </body></html>`;
 }
+/* ===== Imprimir el pagaré del Santander (papel continuo) =====
+   El pagaré mide 20,1 × 7,56 cm. La Pantum no admite tamaño personalizado: se imprime como SOBRE DL (11 × 22 cm),
+   con el pagaré centrado en el ancho y entrando primero por su lado derecho (el del IBAN).
+   Posiciones en mm desde la esquina superior izquierda del pagaré (línea base del texto).
+   Ajuste probado en la oficina (01/12/2026): texto 1,5 mm más abajo → dy: 1.5 */
+const PAGARE_IMP = { dx: 0, dy: 1.5, fs: 10.5, ciudad: 'Macael', alReves: false };
+const PAGARE_POS = {
+  vtoD: { x: 37, y: 24.3, a: 'c' }, vtoM: { x: 59, y: 24.3, a: 'c' }, vtoA: { x: 84, y: 24.3, a: 'c' },
+  imp: { x: 178, y: 24.3, a: 'r' }, ben: { x: 29, y: 33.2 },
+  l1: { x: 32, y: 37.6, w: 150 }, l2: { x: 29, y: 42.4, w: 153 },
+  lug: { x: 116, y: 46.2, a: 'r' }, emM: { x: 143, y: 46.2, a: 'c' }, emA: { x: 177, y: 46.2, a: 'c' }
+};
+const LT_U = ['', 'uno', 'dos', 'tres', 'cuatro', 'cinco', 'seis', 'siete', 'ocho', 'nueve', 'diez', 'once', 'doce', 'trece', 'catorce', 'quince', 'dieciséis', 'diecisiete', 'dieciocho', 'diecinueve', 'veinte', 'veintiuno', 'veintidós', 'veintitrés', 'veinticuatro', 'veinticinco', 'veintiséis', 'veintisiete', 'veintiocho', 'veintinueve'];
+const LT_D = ['', '', '', 'treinta', 'cuarenta', 'cincuenta', 'sesenta', 'setenta', 'ochenta', 'noventa'];
+const LT_C = ['', 'ciento', 'doscientos', 'trescientos', 'cuatrocientos', 'quinientos', 'seiscientos', 'setecientos', 'ochocientos', 'novecientos'];
+const ltApoc = s => s.replace(/veintiuno$/, 'veintiún').replace(/uno$/, 'un');
+function lt999(n) {
+  if (!n) return ''; if (n === 100) return 'cien';
+  const c = Math.floor(n / 100), r = n % 100; let s = LT_C[c];
+  if (r) s += (s ? ' ' : '') + (r < 30 ? LT_U[r] : LT_D[Math.floor(r / 10)] + (r % 10 ? ' y ' + LT_U[r % 10] : ''));
+  return s;
+}
+function numLetras(n) {
+  n = Math.floor(n); if (!n) return 'cero';
+  const mi = Math.floor(n / 1e6), k = Math.floor((n % 1e6) / 1000), r = n % 1000; let s = '';
+  if (mi) s += mi === 1 ? 'un millón' : ltApoc(lt999(mi)) + ' millones';
+  if (k) s += (s ? ' ' : '') + (k === 1 ? 'mil' : ltApoc(lt999(k)) + ' mil');
+  if (r) s += (s ? ' ' : '') + lt999(r);
+  return s;
+}
+function importeEnLetras(v) {
+  const cent = Math.round(num(v) * 100), e = Math.floor(cent / 100), c = cent % 100;
+  let s = ltApoc(numLetras(e)) + (e === 1 ? ' euro' : e && e % 1e6 === 0 ? ' de euros' : ' euros');
+  if (c) s += ' con ' + ltApoc(numLetras(c)) + (c === 1 ? ' céntimo' : ' céntimos');
+  return s;
+}
+/* Solo los pagarés del Santander tienen este formato de papel */
+const canPrintPagare = l => !!l && l.method === 'Pagaré' && /santander/i.test(String(l.issuingBank || ''));
+function pagareSantanderHtml(l) {
+  const sup = byId(state.suppliers, l.supplierId) || {};
+  const C = PAGARE_IMP, MES = ['ENERO', 'FEBRERO', 'MARZO', 'ABRIL', 'MAYO', 'JUNIO', 'JULIO', 'AGOSTO', 'SEPTIEMBRE', 'OCTUBRE', 'NOVIEMBRE', 'DICIEMBRE'];
+  const ctx = document.createElement('canvas').getContext('2d');
+  const anchoMM = s => { ctx.font = `bold ${C.fs}pt "Courier New", monospace`; return ctx.measureText(s).width * 25.4 / 96; };
+  const o = {}, v = round2(num(l.amount));
+  const vto = isoOk(l.dueDate) ? dayjs(l.dueDate) : null, em = dayjs(isoOk(l.emissionDate) ? l.emissionDate : todayISO());
+  if (vto) { o.vtoD = String(vto.date()); o.vtoM = MES[vto.month()]; o.vtoA = String(vto.year()); }
+  o.imp = '**' + fmtMoney(v).replace(/\s*€/, '') + '**';
+  o.ben = String(sup.name || '').toUpperCase();
+  const pal = (importeEnLetras(v) + ' ***').toUpperCase().split(' '); let a = '', i = 0;
+  while (i < pal.length && anchoMM((a ? a + ' ' : '') + pal[i]) <= PAGARE_POS.l1.w) { a += (a ? ' ' : '') + pal[i]; i++; }
+  o.l1 = a; o.l2 = pal.slice(i).join(' ');
+  let ciudad = C.ciudad; try { const e = JSON.parse(localStorage.getItem('panelTesoreriaEmpresa') || 'null'); if (e && e.ciudad) ciudad = e.ciudad; } catch (x) {}
+  o.lug = (ciudad + ', ' + em.date()).toUpperCase(); o.emM = MES[em.month()]; o.emA = String(em.year());
+  const tr = { c: 'translate(-50%,-80%)', r: 'translate(-100%,-80%)' };
+  const campos = Object.keys(PAGARE_POS).filter(k => o[k]).map(k => { const p = PAGARE_POS[k];
+    return `<div style="position:absolute;white-space:nowrap;line-height:1;left:${p.x + C.dx}mm;top:${p.y + C.dy}mm;transform:${tr[p.a] || 'translateY(-80%)'}">${escapeHtml(o[k])}</div>`; }).join('');
+  const giro = C.alReves ? 'translateX(75.6mm) rotate(90deg)' : 'translateY(201mm) rotate(-90deg)';
+  return `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Pagaré ${escapeHtml(l.effectNumber || '')}</title><style>
+    @page { size: 110mm 220mm; margin: 0; }
+    html, body { margin: 0; width: 110mm; height: 220mm; }
+    .dl { position: relative; width: 110mm; height: 220mm; overflow: hidden; }
+    .zona { position: absolute; top: 0; left: 17.2mm; width: 75.6mm; height: 201mm; }
+    .pag { position: absolute; left: 0; top: 0; width: 201mm; height: 75.6mm; transform-origin: 0 0; transform: ${giro};
+      font-family: "Courier New", Courier, monospace; font-weight: bold; font-size: ${C.fs}pt; color: #000; }
+  </style></head><body><div class="dl"><div class="zona"><div class="pag">${campos}</div></div></div></body></html>`;
+}
+function printPagare(l) {
+  if (!l || !(num(l.amount) > 0)) return showToast('El pagaré no tiene importe.');
+  if (!isoOk(l.dueDate)) showToast('Ojo: el pagaré no tiene vencimiento.');
+  printDoc(pagareSantanderHtml(l));
+  showToast('Mete el pagaré como sobre DL, entrando por su lado derecho');
+}
+
+/* ===== Emitir un pagaré / confirming / cheque a un proveedor =====
+   Para la factura entera o una parte, sin pasar por «pago parcial». Queda como efecto emitido (sale en Control de efectos),
+   con el banco nuestro que lo emite. Lo que no cubre sigue pendiente en la factura. */
+function openEmitEffectForm(invoiceId, back) {
+  const inv = byId(state.invoicesIn, invoiceId); if (!inv) return;
+  const sup = byId(state.suppliers, inv.supplierId) || {};
+  const lines = state.invoiceInPayments.filter(p => p.invoiceId === invoiceId), pieces = grpPieces(invoiceId, false);
+  const view = (lines.length || pieces.length) ? [...lines, ...pieces] : inLines(inv);
+  const cubierto = round2(view.filter(l => l.paid || l._grp || effectIssued(l)).reduce((s, l) => s + num(l.amount), 0));
+  const pend = round2(num(inv.amount) - cubierto);
+  if (pend <= 0.005) return showToast('Esta factura ya está pagada o tiene sus efectos emitidos.');
+  const plan = view.find(l => !l.paid && !l._grp && !effectIssued(l)) || {};
+  const method0 = EFFECT_METHODS.includes(plan.method) ? plan.method : (EFFECT_METHODS.includes(sup.paymentMethod) ? sup.paymentMethod : 'Pagaré');
+  const banks = bankOptions(false).filter(o => o.value !== CASH && o.value !== '');
+  const defBk = (banks.find(o => /santander/i.test(o.label)) || banks.find(o => o.value === mainBankId()) || banks[0] || { label: '' }).label;
+  /* nº sugerido: el siguiente al último pagaré emitido (los talonarios van seguidos) */
+  const lastNum = m => { const ls = state.invoiceInPayments.filter(p => p.method === m && p.effectNumber).sort((a, b) => ((a.emissionDate || a.date || '') + a.effectNumber).localeCompare((b.emissionDate || b.date || '') + b.effectNumber)); return ls.length ? nextEffectNumber(ls[ls.length - 1].effectNumber) : ''; };
+  const goBack = () => back === 'pays' ? renderPaymentsModal(invoiceId, 'invoicesIn') : closeModal();
+  const root = document.getElementById('modalRoot');
+  root.innerHTML = `<div class="modal-overlay" id="emOv"><div class="modal" style="max-width:460px">
+    <h3>Emitir efecto · ${escapeHtml(sup.name || '')}</h3>
+    <p class="field-hint">Factura <strong>${escapeHtml(inv.number || '—')}</strong> · total ${fmtMoney(inv.amount)} · por cubrir <strong class="mono">${fmtMoney(pend)}</strong>. Si el importe es menor, lo que falta sigue pendiente en la factura.</p>
+    <form id="emForm">
+      <div class="form-row"><label>Forma</label><select id="em_m">${EFFECT_METHODS.map(m => `<option ${m === method0 ? 'selected' : ''}>${m}</option>`).join('')}</select></div>
+      <div class="form-row"><label>Importe (€)</label><input type="number" step="0.01" inputmode="decimal" id="em_a" value="${pend.toFixed(2)}" style="text-align:right"></div>
+      <div class="form-row"><label>Nº de <span id="em_nl">pagaré</span></label><input id="em_n" value="${escapeHtml(lastNum(method0))}" placeholder="5.267.972"></div>
+      <div class="form-row"><label>Banco que lo emite</label><select id="em_b">${banks.map(o => `<option ${o.label === defBk ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}</select></div>
+      <div class="form-row"><label>Fecha de emisión</label><input type="date" id="em_e" value="${todayISO()}"></div>
+      <div class="form-row"><label>Vencimiento</label><input type="date" id="em_v" value="${isoOk(plan.dueDate) ? plan.dueDate : ''}"></div>
+      <div class="form-row checkline" id="em_pBox"><input type="checkbox" id="em_p" checked><label for="em_p">Imprimir el pagaré al guardar (papel continuo Santander, como sobre DL)</label></div>
+      <div class="modal-actions"><button type="button" class="btn" id="em_c">Cancelar</button><button type="submit" class="btn btn-primary">Guardar</button></div>
+    </form></div></div>`;
+  const $ = id => document.getElementById(id);
+  const sync = () => { const m = $('em_m').value; $('em_nl').textContent = m === 'Confirming' ? 'confirming' : m === 'Cheque' ? 'cheque' : 'pagaré'; $('em_pBox').style.display = canPrintPagare({ method: m, issuingBank: $('em_b').value }) ? '' : 'none'; };
+  $('em_m').onchange = () => { if (!$('em_n').value) $('em_n').value = lastNum($('em_m').value); sync(); };
+  $('em_b').onchange = sync; sync();
+  $('emOv').onclick = e => { if (e.target.id === 'emOv') goBack(); };
+  $('em_c').onclick = goBack;
+  $('emForm').onsubmit = async ev => {
+    ev.preventDefault();
+    const amount = round2(num($('em_a').value)), method = $('em_m').value, em = $('em_e').value, due = $('em_v').value;
+    if (!(amount > 0)) return showToast('Pon el importe.');
+    if (amount > pend + 0.005) return showToast(`El importe supera lo que falta por cubrir (${fmtMoney(pend)}).`);
+    if (!isoOk(em) || !isoOk(due)) return showToast('Pon la fecha de emisión y el vencimiento.');
+    const data = { invoiceId, amount, date: em, emissionDate: em, dueDate: due, method, effectNumber: $('em_n').value.trim(), issuingBank: $('em_b').value,
+      note: '', resto: false, paid: false, paidDate: '', paidBank: '' };
+    const imprimir = $('em_pBox').style.display !== 'none' && $('em_p').checked;
+    try {
+      /* lo que cubre el efecto se descuenta de las líneas pendientes «sin emitir» (lo pactado) */
+      let cut = Math.round(amount * 100);
+      for (const x of lines.filter(l => !l.paid && !effectIssued(l))) {
+        if (cut <= 0) break;
+        const a = Math.round(num(x.amount) * 100), d = Math.min(a, cut); cut -= d;
+        if (a - d <= 0) await db.collection('invoiceInPayments').doc(x.id).delete();
+        else await db.collection('invoiceInPayments').doc(x.id).update({ amount: (a - d) / 100 });
+      }
+      await db.collection('invoiceInPayments').add(data);
+      /* factura de un solo pago: si el efecto no la cubre entera, el resto queda como línea pendiente */
+      const resto = round2(pend - amount);
+      if (!lines.length && !pieces.length && resto > 0.005)
+        await db.collection('invoiceInPayments').add({ invoiceId, amount: resto, date: todayISO(), dueDate: isoOk(plan.dueDate) ? plan.dueDate : (inv.dueDate || ''), method: plan.method || inv.paymentMethod || 'Transferencia', note: 'Resto pendiente', resto: true, paid: false, paidDate: '', paidBank: '' });
+      showToast(`${method} emitido`);
+      if (imprimir) printPagare({ ...data, supplierId: inv.supplierId, invoiceNumber: inv.number });
+    } catch (e) { console.error(e); showToast('No se pudo guardar.'); }
+    if (back === 'pays') reopenPays(invoiceId, 'invoicesIn'); else { closeModal(); setTimeout(render, 200); }
+  };
+}
 function computeAutoIva(mKey) {
   /* en octubre se paga julio-septiembre: el trimestre que termina el mes anterior al pago */
   const end = dayjs(mKey + '-01').subtract(1, 'month').endOf('month');
@@ -1426,7 +1566,7 @@ function remFaltan(s, method) {
 }
 
 function renderRemesa() {
-  if (!remExec) remExec = nextWorkday();
+  if (!remExec) remExec = todayISO(); /* por defecto, el día en que se hace la remesa */
   const all = remesaLines();
   all.forEach(l => { const k = remKey(l); if (!remSel[k]) remSel[k] = { on: false, method: l.method === 'Confirming' ? 'Confirming' : l.method === 'Transferencia' ? 'Transferencia' : '', due: isoOk(l.dueDate) ? l.dueDate : '' }; });
   const supIds = [...new Set(all.map(l => l.supplierId))].sort((a, b) => (byId(state.suppliers, a)?.name || '').localeCompare(byId(state.suppliers, b)?.name || '', 'es'));
@@ -3379,6 +3519,19 @@ function payProvisionItem(i) {
   if (P.t === 'iva') return openIvaChoice(P.qid, P.qlabel, i.amount, P.due);
   if (P.t === 'fx') return payFixed(P.id, P.m, round2(i.amount));
   const cobro = i.kind === 'in';
+  /* proveedor con pagaré / confirming pactado y aún sin emitir: elegir entre emitir el efecto o pagarlo ya por banco */
+  if (P.t === 'in' && i.cat === 'proveedor' && EFFECT_METHODS.includes(i.method) && !i._direct) {
+    const root = document.getElementById('modalRoot');
+    root.innerHTML = `<div class="modal-overlay" id="chOv"><div class="modal" style="max-width:420px"><h3>Pagar ${fmtMoney(i.amount)} · ${escapeHtml(i.name || '')}${i.invNum ? ' · fra. ' + escapeHtml(i.invNum) : ''}</h3>
+      <p class="field-hint">Lo pactado con este proveedor es <strong>${escapeHtml(i.method)}</strong>. ¿Cómo lo pagas?</p>
+      <div class="modal-actions" style="justify-content:flex-start;flex-wrap:wrap"><button class="btn btn-primary" id="chEm">Emitir ${escapeHtml(i.method.toLowerCase())}</button><button class="btn" id="chBk">Pagado ya por banco</button></div>
+      <div class="modal-actions"><button class="btn" id="chNo">Cancelar</button></div></div></div>`;
+    document.getElementById('chOv').onclick = e => { if (e.target.id === 'chOv') closeModal(); };
+    document.getElementById('chNo').onclick = closeModal;
+    document.getElementById('chEm').onclick = () => openEmitEffectForm(P.invoiceId);
+    document.getElementById('chBk').onclick = () => payProvisionItem({ ...i, _direct: true });
+    return;
+  }
   askBank({ title: `${cobro ? 'Cobrar' : 'Pagar'} ${fmtMoney(i.amount)} · ${escapeHtml(i.name || i.label)}${i.invNum ? ' · fra. ' + escapeHtml(i.invNum) : ''}`, defBank: defB,
     onOk: async (bank, date) => {
       try {
@@ -3467,7 +3620,7 @@ function renderControl() {
     const overdue = r => !r.done && r.dueDate && r.dueDate < today;
     const hl = r => { if (r.negotiated) return 'hl-fuchsia'; if (isProv) { const bk = lineBank(r, 'paidBank'); return r.paid && bk && bk !== CASH ? 'hl-yellow' : ''; } if (r.method === 'Confirming') return r.collected ? 'hl-yellow' : ''; return (r.remesado || r.collected) ? 'hl-yellow' : ''; };
     const canSel = r => !isProv && !r.done && !r.remesado && r.method !== 'Confirming';
-    const pagBtns = r => isProv && (r.method === 'Pagaré' || r.method === 'Cheque') ? `<button class="btn btn-sm" data-pag="env" data-k="${r.invoiceId}|${r.id || ''}">Sobre</button> <button class="btn btn-sm" data-pag="carta" data-k="${r.invoiceId}|${r.id || ''}">Carta</button>` : '';
+    const pagBtns = r => isProv && (r.method === 'Pagaré' || r.method === 'Cheque') ? `${canPrintPagare(r) && !r.done ? `<button class="btn btn-sm" data-pag="imp" data-k="${r.invoiceId}|${r.id || ''}" title="Imprimir el pagaré del Santander (como sobre DL)">Pagaré</button> ` : ''}<button class="btn btn-sm" data-pag="env" data-k="${r.invoiceId}|${r.id || ''}">Sobre</button> <button class="btn btn-sm" data-pag="carta" data-k="${r.invoiceId}|${r.id || ''}">Carta</button>` : '';
     body = `<div class="card">
       <div class="month-nav">
         <button class="btn btn-sm" id="prevM">←</button>
@@ -3540,6 +3693,7 @@ function renderControl() {
   const pagLines = {}; rows.forEach(l => { pagLines[(l.invoiceId || '') + '|' + (l.id || '')] = l; });
   document.querySelectorAll('[data-pag]').forEach(b => b.onclick = ev => {
     ev.stopPropagation(); const l = pagLines[b.dataset.k]; if (!l) return;
+    if (b.dataset.pag === 'imp') return printPagare(l);
     if (b.dataset.pag === 'env') {
       const sp = byId(state.suppliers, l.supplierId); if (!sp) return showToast('Proveedor no encontrado');
       if (!sp.address) showToast('Este proveedor no tiene dirección postal: añádela en su ficha.');
@@ -4155,13 +4309,14 @@ function renderPaymentsModal(invoiceId, col) {
               <td class="num">${fmtMoney(l.amount)}</td><td class="mono">${fmtDate(l.dueDate)}</td><td>${escapeHtml(l.method || '—')}${l.resto && !l[K.done] && EFFECT_METHODS.includes(l.method) ? ` <span class="muted" style="font-size:12px">(${isOut ? 'sin recibir' : 'sin emitir'})</span>` : ''}</td>
               <td class="muted">${escapeHtml(isOut ? (l.issuingBank || '') : (l.note || ''))}</td>
               <td>${l[K.done] ? `<span class="pill pill-income">${K.Past} ${fmtDate(l[K.dDate])}</span>${bname(l[K.dBank]) ? ' <span class="muted">· ' + escapeHtml(bname(l[K.dBank])) + '</span>' : ''}` : l._grp ? `<span class="pill pill-neutral">${isOut ? (l.remesado ? 'Remesado' : 'En cartera') : 'Emitido'}</span>` : `<button class="btn btn-sm btn-primary" data-payline="${l.id || ''}">${isOut ? 'Cobrar' : 'Pagar'}</button>`}</td>
-              <td style="white-space:nowrap">${l._grp ? `<span class="muted" style="font-size:12px">${escapeHtml(l.method || 'Pago')} agrupado${l.effectNumber ? ' nº ' + escapeHtml(l.effectNumber) : ''} de ${fmtMoney(l._grpTotal)}</span>` : l.id ? `<button class="link-btn" data-editpay="${l.id}">Editar</button> · <button class="link-btn" data-delpay="${l.id}" style="color:var(--expense)">Quitar</button>` : (l[K.done] ? `<button class="link-btn" data-undoimpl="1">Desmarcar</button>` : '')}</td>
+              <td style="white-space:nowrap">${!isOut && !l[K.done] && l.id && effectIssued(l) && canPrintPagare(l) ? `<button class="link-btn" data-prnpag="${l.id}">Imprimir</button> · ` : ''}${l._grp ? `<span class="muted" style="font-size:12px">${escapeHtml(l.method || 'Pago')} agrupado${l.effectNumber ? ' nº ' + escapeHtml(l.effectNumber) : ''} de ${fmtMoney(l._grpTotal)}</span>` : l.id ? `<button class="link-btn" data-editpay="${l.id}">Editar</button> · <button class="link-btn" data-delpay="${l.id}" style="color:var(--expense)">Quitar</button>` : (l[K.done] ? `<button class="link-btn" data-undoimpl="1">Desmarcar</button>` : '')}</td>
             </tr>`).join('')}
           </tbody>
         </table></div>
-        <div class="field-hint" style="margin:8px 0">«${isOut ? 'Cobrar' : 'Pagar'}» anota la línea entera. Si solo se ${isOut ? 'cobra' : 'paga'} una parte, usa «Añadir ${K.verb} parcial»: lo que pongas se descuenta solo de lo pendiente.</div>
+        <div class="field-hint" style="margin:8px 0">«${isOut ? 'Cobrar' : 'Pagar'}» anota la línea entera. Si solo se ${isOut ? 'cobra' : 'paga'} una parte, usa «Añadir ${K.verb} parcial»: lo que pongas se descuenta solo de lo pendiente.${isOut ? '' : ' Para pagar con pagaré, confirming o cheque usa «Emitir pagaré / confirming»: eliges el banco que lo emite y puedes imprimir el pagaré.'}</div>
         <div class="modal-actions" style="justify-content:flex-start;flex-wrap:wrap">
           ${left > 0.005 ? `<button class="btn btn-primary" id="payAll">${isOut ? 'Cobrar' : 'Pagar'} todo lo pendiente (${fmtMoney(left)})</button>` : ''}
+          ${!isOut && left > 0.005 ? `<button class="btn btn-primary" id="emitEff">Emitir pagaré / confirming</button>` : ''}
           ${left > 0.005 ? `<button class="btn" id="addPayLine">+ Añadir ${K.verb} parcial</button>` : ''}
         </div>
         <div class="modal-actions"><button class="btn" id="payClose">Cerrar</button></div>
@@ -4192,6 +4347,8 @@ function renderPaymentsModal(invoiceId, col) {
   });
   const ui = root.querySelector('[data-undoimpl]'); if (ui) ui.onclick = async () => { await db.collection(col).doc(invoiceId).update({ [K.done]: false, [K.dDate]: '', [K.dBank]: '' }); reopenPays(invoiceId, col); };
   const ap = document.getElementById('addPayLine'); if (ap) ap.onclick = () => openPayLineForm(invoiceId, col, payCol, null, left);
+  const ee = document.getElementById('emitEff'); if (ee) ee.onclick = () => openEmitEffectForm(invoiceId, 'pays');
+  root.querySelectorAll('[data-prnpag]').forEach(b => b.onclick = () => { const l = lines.find(x => x.id === b.dataset.prnpag); if (l) printPagare({ ...l, supplierId: inv.supplierId, invoiceNumber: inv.number }); });
   const fx = document.getElementById('payFix'); if (fx) fx.onclick = async () => {
     const { ops, excess } = balanceOps(inv, allL, null, isOut);
     try { await runOps(payCol, ops); showToast(excess ? `Cuadrado lo pendiente; siguen sobrando ${fmtMoney(excess)} ya ${K.past}s` : 'Pendiente cuadrado con el total'); } catch (e) { console.error(e); showToast('No se pudo guardar.'); }
@@ -4233,6 +4390,7 @@ function openPayLineForm(invoiceId, col, payCol, existingId, suggestedAmount) {
         <div class="form-row checkline"><input type="checkbox" id="lf_got" ${existing ? (existing.resto ? '' : 'checked') : 'checked'}><label for="lf_got">${isOut ? 'Efecto recibido (lo tenemos en mano)' : 'Efecto ya emitido al proveedor'}</label></div>
         <div class="field-hint" style="margin:-4px 0 8px">Si no está marcado, es solo la forma pactada: no sale en Control de efectos y sigue en ${isOut ? 'Facturas por cobrar' : 'Facturas por pagar'}.</div>
         <div class="form-row" id="lf_emBox" style="${existing && existing.resto ? 'display:none' : ''}"><label>Fecha de emisión del efecto</label><input type="date" id="lf_em" value="${draft.emissionDate || todayISO()}"></div>
+        ${isOut ? '' : `<div class="form-row" id="lf_ibBox" style="${existing && existing.resto ? 'display:none' : ''}"><label>Banco que lo emite</label><select id="lf_ibank"><option value="">— Sin indicar —</option>${bankOptions(false).filter(o => o.value !== CASH && o.value !== '').map(o => `<option ${o.label === (draft.issuingBank || '') ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}</select></div>`}
       </div>
       <div id="lf_doneBox" style="${draft[K.done] ? '' : 'display:none'}">
         <div class="form-row"><label>Fecha de ${K.verb}</label><input type="date" id="lf_pdate" value="${draft[K.dDate] || draft.date || todayISO()}"></div>
@@ -4244,7 +4402,7 @@ function openPayLineForm(invoiceId, col, payCol, existingId, suggestedAmount) {
       </div>
     </form>
   </div></div>`;
-  const effSync = () => { const eff = EFFECT_METHODS.includes(document.getElementById('lf_method').value), d = document.getElementById('lf_done').checked; document.getElementById('lf_effBox').style.display = eff && !d ? '' : 'none'; document.getElementById('lf_emBox').style.display = document.getElementById('lf_got').checked ? '' : 'none'; };
+  const effSync = () => { const eff = EFFECT_METHODS.includes(document.getElementById('lf_method').value), d = document.getElementById('lf_done').checked; document.getElementById('lf_effBox').style.display = eff && !d ? '' : 'none'; document.getElementById('lf_emBox').style.display = document.getElementById('lf_got').checked ? '' : 'none'; const ib = document.getElementById('lf_ibBox'); if (ib) ib.style.display = document.getElementById('lf_got').checked ? '' : 'none'; };
   document.getElementById('lf_done').onchange = e => { document.getElementById('lf_doneBox').style.display = e.target.checked ? '' : 'none'; effSync(); };
   document.getElementById('lf_method').onchange = effSync;
   document.getElementById('lf_got').onchange = effSync;
@@ -4269,7 +4427,7 @@ function openPayLineForm(invoiceId, col, payCol, existingId, suggestedAmount) {
       data.emissionDate = !got ? '' : (!done && document.getElementById('lf_em').value) ? document.getElementById('lf_em').value : (existing && existing.emissionDate ? existing.emissionDate : (data[K.dDate] || data.date));
     } else data.resto = false;
     if (isOut) { data.issuingBank = document.getElementById('lf_bank').value; data.remesado = draft.remesado || false; data.remittanceBank = draft.remittanceBank || ''; }
-    else data.note = document.getElementById('lf_bank').value;
+    else { data.note = document.getElementById('lf_bank').value; const ib = document.getElementById('lf_ibank'); if (ib && EFFECT_METHODS.includes(data.method) && !data.resto) data.issuingBank = ib.value; }
     const others = [...state[payCol].filter(p => p.invoiceId === invoiceId && p.id !== existingId), ...grpPieces(invoiceId, isOut)];
     try {
       let ops = [];
