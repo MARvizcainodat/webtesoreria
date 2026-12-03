@@ -619,9 +619,26 @@ function outLines(inv) {
 /* Vencimiento NUESTRO de una factura de proveedor sin efecto emitido: fecha de factura + nuestro plazo real con ese proveedor
    (sacado del diario de A3: emisión → pago en banco), no el vencimiento que pone el proveedor en su factura.
    Facturas pequeñas: si el proveedor tiene «menos de X € → transferencia a N días», se aplica ese plazo y esa forma. */
+/* Serie de una factura de proveedor: 99/5404 → 99 · FV099-000012673 → 99 · 50/2475 → 50 */
+function invSeries(number) {
+  const m = String(number || '').toUpperCase().replace(/^[A-Z]+/, '').match(/^0*(\d+)[\/\-]/);
+  return m ? m[1] : '';
+}
+/* Plazos por serie del proveedor, escritos en su ficha como «99=60 Gasoil; 50=90 Suministros» */
+function supplierTermRules(s) {
+  if (!s) return [];
+  if (s.termRulesText) return String(s.termRulesText).split(/[;\n]+/).map(t => t.trim().match(/^0*(\d+)\s*=\s*(\d+)\s*(.*)$/)).filter(Boolean).map(m => ({ series: m[1], days: +m[2], label: m[3].trim() }));
+  return (s.termRules || []).map(r => ({ series: String(+r.series), days: +r.days, label: r.label || '' }));
+}
+function invTermRule(inv) {
+  const ser = invSeries(inv.number);
+  return ser ? supplierTermRules(byId(state.suppliers, inv.supplierId)).find(r => r.series === ser) || null : null;
+}
 function ourInDue(inv) {
   const s = byId(state.suppliers, inv.supplierId), base = isoOk(inv.date) ? inv.date : '';
   if (!base) return { dueDate: inv.dueDate || '', method: inv.paymentMethod || '' };
+  const rule = invTermRule(inv); /* plazo acordado para esa serie (p. ej. gasoil a 60 días) */
+  if (rule && rule.days > 0) return { dueDate: dayjs(base).add(rule.days, 'day').format('YYYY-MM-DD'), method: inv.paymentMethod || s.paymentMethod || '', label: rule.label };
   const small = s && num(s.smallLimit) > 0 && num(s.smallTermDays) > 0 && Math.abs(num(inv.amount)) < num(s.smallLimit);
   const days = small ? num(s.smallTermDays) : num(s && s.paymentTermDays);
   if (!(days > 0)) return { dueDate: inv.dueDate || '', method: inv.paymentMethod || '' };
@@ -1458,7 +1475,7 @@ function renderPorPagar() {
         <tbody>
           ${groups.length === 0 ? `<tr><td colspan="7" class="empty">${ppVenc ? 'No hay facturas con este filtro de vencimiento.' : 'No hay facturas de proveedores pendientes de pago.'}</td></tr>` : ''}
           ${groups.map(g => `<tr style="background:var(--surface-2);cursor:default"><td style="font-weight:700">${escapeHtml(g.name)} <span class="muted" style="font-weight:400">· ${g.lines.length}</span></td><td class="num" style="font-weight:700">${fmtMoney(sum(g.lines))}</td><td colspan="5"></td></tr>
-            ${g.lines.map(l => `<tr data-ppinv="${l.invoiceId}"><td class="mono">${escapeHtml(l.invoiceNumber || '—')}${l._implicit ? '' : ' <span class="muted">(parcial)</span>'}</td><td class="num">${fmtMoney(l.amount)}</td><td class="mono">${dueTxt(l)}</td><td>${dayPill(l)}</td><td class="mono">${fmtDate(l.invDate)}</td><td>${methTxt(l)}${l.issuingBank ? ' <span class="muted">· ' + escapeHtml(l.issuingBank) + '</span>' : ''}</td><td class="muted">${escapeHtml(l.works || '—')}</td></tr>`).join('')}`).join('')}
+            ${g.lines.map(l => `<tr data-ppinv="${l.invoiceId}"><td class="mono">${escapeHtml(l.invoiceNumber || '—')}${l._implicit ? '' : ' <span class="muted">(parcial)</span>'}${(() => { const inv = byId(state.invoicesIn, l.invoiceId), r = inv && invTermRule(inv); return r && r.label ? ` <span class="muted">· ${escapeHtml(r.label)}</span>` : ''; })()}</td><td class="num">${fmtMoney(l.amount)}</td><td class="mono">${dueTxt(l)}</td><td>${dayPill(l)}</td><td class="mono">${fmtDate(l.invDate)}</td><td>${methTxt(l)}${l.issuingBank ? ' <span class="muted">· ' + escapeHtml(l.issuingBank) + '</span>' : ''}</td><td class="muted">${escapeHtml(l.works || '—')}</td></tr>`).join('')}`).join('')}
           ${groups.length ? `<tr><td style="font-weight:700;border-top:2px solid var(--border-strong)">TOTAL</td><td class="num" style="font-weight:700;border-top:2px solid var(--border-strong)">${fmtMoney(total)}</td><td colspan="5" style="border-top:2px solid var(--border-strong)"></td></tr>` : ''}
         </tbody></table></div>
     </div>`;
@@ -2852,7 +2869,7 @@ function renderSupplierDetail(id) {
         <div class="field"><div class="k">IBAN</div><div class="v mono">${s.iban ? escapeHtml(s.iban) + (RemesaSantander.ibanValido(s.iban) ? '' : ' <span style="color:var(--expense)">(incorrecto)</span>') : '—'}</div></div>
         <div class="field"><div class="k">Domicilio para el banco</div><div class="v">${escapeHtml([s.street, [s.zip, s.city].filter(Boolean).join(' '), s.province].filter(Boolean).join(' · ') || '—')}</div></div>
         <div class="field"><div class="k">Forma de pago</div><div class="v"><span class="pill pill-neutral">${escapeHtml(s.paymentMethod||'—')}</span></div></div>
-        <div class="field"><div class="k">Plazo de pago</div><div class="v">${num(s.paymentTermDays)>0?num(s.paymentTermDays)+' días':PROV_TERM+' días <span class="muted">(provisional, sin revisar)</span>'}</div></div>
+        <div class="field"><div class="k">Plazo de pago</div><div class="v">${num(s.paymentTermDays)>0?num(s.paymentTermDays)+' días':PROV_TERM+' días <span class="muted">(provisional, sin revisar)</span>'}${supplierTermRules(s).map(r => `<br><span class="muted">Serie ${escapeHtml(r.series)}${r.label ? ' (' + escapeHtml(r.label) + ')' : ''}: ${r.days} días</span>`).join('')}</div></div>
         ${s.notes?`<div class="field wide"><div class="k">Notas</div><div class="v">${escapeHtml(s.notes)}</div></div>`:''}
       </div>
       <div>
@@ -3786,6 +3803,7 @@ const ENTITY_CONFIG = {
       { key:'province', label:'Provincia', type:'text' },
       { key:'paymentMethod', label:'Forma de pago', type:'select', options: PAYMENT_METHODS },
       { key:'paymentTermDays', label:'Plazo de pago (días)', type:'number' },
+      { key:'termRulesText', label:'Plazos distintos por serie de factura (opcional). Ej.: 99=60 Gasoil; 50=90 Suministros', type:'text' },
       { key:'notes', label:'Notas', type:'textarea' },
     ]
   },
