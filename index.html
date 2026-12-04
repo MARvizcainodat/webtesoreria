@@ -255,7 +255,7 @@
 
   /* ---------- defensa de formatos: fechas, importes y casillas que lleguen como texto ---------- */
   var DATE_F = ['date','dueDate','paidDate','collectedDate','nextDate','remittanceDate','emissionDate','issueDate','lastDate','offerDate'];
-  var NUM_F = ['amount','budget','paymentTermDays','installmentsRemaining','quantity','unitPrice','price','base','iva','ivaAmount','ivaRate','pieces','length','width','thickness','polishedFaces','drips','defaultThickness','unitCost'];
+  var NUM_F = ['amount','budget','paymentTermDays','installmentsRemaining','quantity','unitPrice','price','base','iva','ivaAmount','ivaRate','pieces','length','width','thickness','polishedFaces','drips','defaultThickness','unitCost','commissionPct'];
   var BOOL_F = ['collected','paid','remesado','autoIvaCalc','received','archived','ivaExempt','main','negotiated'];
   var pad = function (n) { return (n < 10 ? '0' : '') + n; };
   var okDate = function (y, m, d) { var t = new Date(Date.UTC(y, m - 1, d)); return t.getUTCFullYear() === y && t.getUTCMonth() === m - 1 && t.getUTCDate() === d; };
@@ -449,6 +449,7 @@ const SECTIONS = [
   { id: 'provision', label: 'Previsión' },
   { id: 'balance', label: 'Balance financiero' },
   { id: 'effects', label: 'Control de efectos' },
+  { id: 'comisiones', label: 'Comisiones' },
   { id: 'import', label: 'Importar facturas', hidden: true }, /* oculta de momento: la pantalla sigue en el código */
 ];
 
@@ -1225,6 +1226,308 @@ function computeAutoIva(mKey) {
   return (facturado - recibido) * 21 / 121;
 }
 
+/* ===================== COMISIONES DE VENDEDORES ===================== */
+/* Página aparte para controlar lo que se debe a cada comisionista. Nada se apunta en las facturas de los clientes.
+   Como en un Excel con tres hojas:
+   · Comisionistas = proveedores marcados «Es comisionista» (Salvador, César…). Se añade uno nuevo dándolo de alta como proveedor.
+   · Obras = cada obra lleva su comisionista y su % (columna en la obra). Si la obra aún no tiene comisionista elegido,
+     se toma el «vendedor» que ya traía la obra en datt (SALVADOR GEREZ, CESAR LOPEZ-ALONSO).
+   · Liquidaciones = se guardan dentro de la ficha del comisionista (commissionLiquidations): qué facturas de clientes
+     entran, base, %, comisión y su factura de proveedor. El pago se hace como cualquier factura de proveedor.
+   Una factura del cliente da derecho a comisión cuando está COBRADA EN EL BANCO entera (un pagaré en cartera aún no).
+   Empieza en 2026. Base de la comisión = importe sin IVA de la factura. */
+const COM_DESDE = '2026-01-01';
+const NO_COMISION = ['jesus']; /* vendedores de la casa: sus obras no llevan comisión */
+const COM_ESTADOS = [
+  ['', 'Todas'],
+  ['pend', 'Pendiente de cobrar al cliente'],
+  ['cobrada', 'Cobrada: avisar / liquidar'],
+  ['avisada', 'Avisado, esperando su factura'],
+  ['liquidada', 'Liquidada, pendiente de pagarle'],
+  ['pagada', 'Pagada al comisionista'],
+];
+let comAgent = '', comEstado = '', comSel = new Set();
+
+const comAgents = () => state.suppliers.filter(s => s.commissionAgent).sort((a, b) => (a.name || '').localeCompare(b.name || '', 'es'));
+const tokens = t => stripAcc(t).replace(/[^a-z0-9ñ ]/g, ' ').split(/\s+/).filter(x => x.length > 2);
+/* «SALVADOR GEREZ» (vendedor de la obra) ↔ «SALVADOR GEREZ GARCIA» (proveedor): todas las palabras del vendedor están en el nombre */
+function agentBySeller(seller) {
+  const t = tokens(seller); if (!t.length) return null;
+  return comAgents().find(s => { const n = tokens((s.sellerName || '') + ' ' + (s.name || '')); return t.every(x => n.includes(x)); }) || null;
+}
+/* proveedor (sea o no comisionista) cuyo nombre coincide con el vendedor de la obra: para no darlo de alta dos veces */
+function supplierBySeller(seller) { const t = tokens(seller); return t.length ? state.suppliers.find(s => { const n = tokens((s.sellerName || '') + ' ' + (s.name || '')); return t.every(x => n.includes(x)); }) || null : null; }
+/* datos sacados de las facturas de comisión que ya tenemos (para rellenar la ficha al darlo de alta; se pueden cambiar) */
+const COM_CONOCIDOS = {
+  'cesar lopez-alonso': { name: 'CÉSAR LÓPEZ-ALONSO GONZÁLEZ', cif: '28707945N', iban: 'ES14 0049 2015 4720 1402 3115', email: 'cesarlopezalonso1@gmail.com', phone: '640 575 062',
+    address: 'C/ María Callas, nº 1\n41940 Tomares (Sevilla)', street: 'C/ María Callas, nº 1', zip: '41940', city: 'Tomares', province: 'Sevilla' },
+};
+/* La obra «madre»: un presupuesto usa los datos de comisión de su obra */
+const comObra = w => (w && isBudgetDoc(w)) ? byId(state.works, w.obraId) : w;
+/* comisionista de una obra: el elegido en la obra; si no, el vendedor que traía datt */
+function workAgent(w) {
+  if (!w) return { id: '', seller: '' };
+  if (w.commissionAgentId === 'none') return { id: '', seller: '' };
+  if (w.commissionAgentId) return { id: w.commissionAgentId, seller: '' };
+  const seller = String(w.seller || '').trim();
+  if (!seller || NO_COMISION.includes(stripAcc(seller))) return { id: '', seller: '' };
+  const a = agentBySeller(seller);
+  return a ? { id: a.id, seller } : { id: '', seller }; /* vendedor sin dar de alta como comisionista */
+}
+const workPct = w => { const v = w && w.commissionPct; return v === '' || v == null || !isFinite(Number(v)) ? null : Number(v); };
+const liqsOf = s => Array.isArray(s && s.commissionLiquidations) ? s.commissionLiquidations : [];
+const noticesOf = s => (s && s.commissionNotices && typeof s.commissionNotices === 'object') ? s.commissionNotices : {};
+
+/* Todas las facturas de clientes con comisión, cada una con su estado (como una fila del Excel) */
+function comRows() {
+  const liqByInv = {};
+  comAgents().forEach(s => liqsOf(s).forEach(l => (l.items || []).forEach(it => { liqByInv[it.invoiceOutId] = { liq: l, item: it, agentId: s.id }; })));
+  const rows = [];
+  state.invoicesOut.forEach(inv => {
+    if (!isoOk(inv.date) || inv.date < COM_DESDE) return;
+    const obra = comObra(byId(state.works, inv.workId)); if (!obra) return;
+    const ag = workAgent(obra), done = liqByInv[inv.id];
+    if (!ag.id && !ag.seller && !done) return;
+    const agentId = done ? done.agentId : ag.id;
+    const lines = outLines(inv);
+    const pend = round2(lines.filter(l => !l.collected).reduce((s, l) => s + num(l.amount), 0));
+    const cobrado = round2(num(inv.amount) - pend);
+    const cobradaBanco = pend <= 0.005;
+    const fechaCobro = cobradaBanco ? (lines.map(l => l.collectedDate).filter(isoOk).sort().pop() || (isoOk(inv.collectedDate) ? inv.collectedDate : '')) : '';
+    const cartera = lines.filter(l => !l.collected && effectReceived(l)).map(l => l.dueDate).filter(isoOk).sort();
+    const base = round2(baseOf(inv));
+    const pct = done ? num(done.item.pct) : workPct(obra);
+    const comision = done ? round2(num(done.item.amount)) : (pct == null ? null : round2(base * pct / 100));
+    const ag2 = byId(state.suppliers, agentId);
+    const aviso = noticesOf(ag2)[inv.id] || '';
+    let estado;
+    if (done) { const fi = byId(state.invoicesIn, done.liq.invoiceInId); estado = fi && invoiceInStatus(fi).label === 'Pagada' ? 'pagada' : 'liquidada'; }
+    else if (!cobradaBanco) estado = 'pend';
+    else estado = aviso ? 'avisada' : 'cobrada';
+    rows.push({ inv, obra, agentId, seller: ag.seller, base, pct, comision, cobrado, pend, cobradaBanco, fechaCobro, cartera: cartera[0] || '', aviso, estado, liq: done ? done.liq : null });
+  });
+  return rows.sort((a, b) => (a.obra.name || '').localeCompare(b.obra.name || '', 'es') || (a.inv.date < b.inv.date ? -1 : a.inv.date > b.inv.date ? 1 : 0));
+}
+const fD = d => isoOk(d) ? dayjs(d).format('DD/MM/YY') : '—';
+const comPill = r => ({
+  pend: r.cartera ? `<span class="pill pill-neutral" title="Pagaré o confirming recibido, aún sin cobrar en el banco">Pagaré vence ${fD(r.cartera)}</span>` : `<span class="pill pill-neutral">Sin cobrar${r.cobrado > 0.005 ? ' · parcial' : ''}</span>`,
+  cobrada: `<span class="pill pill-warn">Cobrada ${fD(r.fechaCobro)} · avisar</span>`,
+  avisada: `<span class="pill pill-info">Avisado ${fD(r.aviso)}</span>`,
+  liquidada: `<span class="pill pill-expense">Falta pagarle</span>`,
+  pagada: `<span class="pill pill-income">Pagada</span>`,
+}[r.estado]);
+const comName = r => r.agentId ? (byId(state.suppliers, r.agentId)?.name || '¿proveedor borrado?') : (r.seller ? r.seller + ' (sin dar de alta)' : '—');
+
+function renderComisiones() {
+  const all = comRows();
+  const agentKeys = [...new Set([...comAgents().map(s => s.id), ...all.map(r => r.agentId || ('v:' + r.seller))])];
+  const keyOf = r => r.agentId || ('v:' + r.seller);
+  const labelOfKey = k => k.startsWith('v:') ? k.slice(2) + ' (sin dar de alta)' : (byId(state.suppliers, k)?.name || '—');
+  if (comAgent && !agentKeys.includes(comAgent)) comAgent = '';
+  const list = all.filter(r => (!comAgent || keyOf(r) === comAgent) && (!comEstado || r.estado === comEstado));
+  comSel = new Set([...comSel].filter(id => list.some(r => r.inv.id === id && (r.estado === 'cobrada' || r.estado === 'avisada'))));
+  const sum = (arr, f) => round2(arr.reduce((s, r) => s + num(f(r)), 0));
+  const scope = all.filter(r => !comAgent || keyOf(r) === comAgent);
+  const by = e => scope.filter(r => r.estado === e);
+  const sinPct = scope.filter(r => r.comision == null).length;
+
+  /* agrupar: comisionista → obra → facturas */
+  const groups = [];
+  list.forEach(r => {
+    const k = keyOf(r);
+    let g = groups.find(x => x.k === k); if (!g) groups.push(g = { k, label: labelOfKey(k), agentId: r.agentId, obras: [] });
+    let o = g.obras.find(x => x.obra.id === r.obra.id); if (!o) g.obras.push(o = { obra: r.obra, rows: [] });
+    o.rows.push(r);
+  });
+  const selRows = list.filter(r => comSel.has(r.inv.id));
+  const selAgent = [...new Set(selRows.map(r => r.agentId))];
+  const inputSt = 'padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg);color:var(--ink)';
+
+  const agentCards = comAgents().map(s => {
+    const mine = all.filter(r => r.agentId === s.id);
+    return `<div class="kpi" style="cursor:pointer" data-comagent="${s.id}"><div class="label">${escapeHtml(s.name)}</div>
+      <div class="value" style="font-size:17px">${fmtMoney(sum(mine.filter(r => r.estado === 'cobrada' || r.estado === 'avisada'), r => r.comision))}</div>
+      <div class="sub">por liquidar · ${[...new Set(mine.map(r => r.obra.id))].length} obra(s) · <a href="#" data-comedit="${s.id}">ficha</a></div></div>`;
+  }).join('');
+  const sinAlta = [...new Set(all.filter(r => !r.agentId && r.seller).map(r => r.seller))];
+
+  document.getElementById('main').innerHTML = `
+    <div class="topbar"><div><h1>Comisiones</h1><div class="subtitle">Facturas de las obras de cada comisionista desde enero de 2026. Una factura da comisión cuando el dinero está en el banco.</div></div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn" id="comPrint">Listado para el comisionista</button><button class="btn" id="comNew">+ Comisionista</button></div></div>
+    ${sinAlta.length ? `<div class="card" style="border-color:var(--warn)"><strong>Vendedores sin dar de alta como comisionista:</strong> ${sinAlta.map(v => { const ya = supplierBySeller(v); return `${escapeHtml(v)} ${ya ? `<button class="btn btn-sm" data-commark="${ya.id}" data-seller="${escapeHtml(v)}">Marcar a ${escapeHtml(ya.name)} como comisionista</button>` : `<button class="btn btn-sm" data-comalta="${escapeHtml(v)}">Dar de alta</button>`}`; }).join(' · ')}
+      <div class="muted" style="font-size:12px;margin-top:4px">Se dan de alta como proveedor (con NIF e IBAN) para poder apuntar y pagar sus facturas. Si ya existe como proveedor, ábrelo y marca «Es comisionista».</div></div>` : ''}
+    <div class="kpi-row">${agentCards || '<div class="kpi"><div class="label">Sin comisionistas</div><div class="sub">Marca «Es comisionista» en la ficha del proveedor</div></div>'}</div>
+    <div class="kpi-row">
+      <div class="kpi"><div class="label">Cobrado, sin liquidar</div><div class="value">${fmtMoney(sum([...by('cobrada'), ...by('avisada')], r => r.comision))}</div><div class="sub">${by('cobrada').length} por avisar · ${by('avisada').length} avisadas</div></div>
+      <div class="kpi"><div class="label">Liquidado, falta pagarle</div><div class="value expense">${fmtMoney(sum(by('liquidada'), r => r.comision))}</div><div class="sub">${by('liquidada').length} factura(s) de clientes</div></div>
+      <div class="kpi"><div class="label">Pendiente de cobrar al cliente</div><div class="value">${fmtMoney(sum(by('pend'), r => r.comision))}</div><div class="sub">comisión futura · ${by('pend').length} factura(s)</div></div>
+      <div class="kpi"><div class="label">Pagado al comisionista</div><div class="value income">${fmtMoney(sum(by('pagada'), r => r.comision))}</div><div class="sub">desde enero 2026</div></div>
+    </div>
+    <div class="card">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+        <select id="comAg" style="${inputSt}"><option value="">Todos los comisionistas</option>${agentKeys.map(k => `<option value="${escapeHtml(k)}" ${k === comAgent ? 'selected' : ''}>${escapeHtml(labelOfKey(k))}</option>`).join('')}</select>
+        <select id="comEs" style="${inputSt}">${COM_ESTADOS.map(o => `<option value="${o[0]}" ${o[0] === comEstado ? 'selected' : ''}>${o[1]}</option>`).join('')}</select>
+      </div>
+      ${sinPct ? `<div class="muted" style="font-size:12px;margin-bottom:8px;color:var(--warn)">Hay ${sinPct} factura(s) en obras sin % de comisión: ponlo en la fila de la obra (botón «%»).</div>` : ''}
+      <div class="table-wrap"><table>
+        <thead><tr><th></th><th>Nº factura</th><th>Fecha</th><th style="text-align:right">Total</th><th style="text-align:right">Base</th><th style="text-align:right">%</th><th style="text-align:right">Comisión</th><th>Estado</th><th>Liquidación</th></tr></thead>
+        <tbody>
+        ${groups.length === 0 ? `<tr><td colspan="9" class="empty">No hay facturas con este filtro.</td></tr>` : ''}
+        ${groups.map(g => `<tr style="background:var(--surface-2)"><td colspan="6" style="font-weight:700;font-size:14px">${escapeHtml(g.label)}</td><td class="num" style="font-weight:700">${fmtMoney(sum(g.obras.flatMap(o => o.rows), r => r.comision))}</td><td colspan="2"></td></tr>
+          ${g.obras.map(o => { const p = workPct(o.obra); return `<tr><td></td><td colspan="5" style="font-weight:600">${escapeHtml(o.obra.name)} <span class="muted" style="font-weight:400">· ${escapeHtml(byId(state.clients, o.obra.clientId)?.name || '')}</span>
+              <button class="btn btn-sm" data-compct="${o.obra.id}" title="% de comisión de esta obra">% ${p == null ? '¿?' : String(p).replace('.', ',')}</button></td>
+              <td class="num" style="font-weight:600">${fmtMoney(sum(o.rows, r => r.comision))}</td><td colspan="2"></td></tr>
+            ${o.rows.map(r => { const can = r.estado === 'cobrada' || r.estado === 'avisada'; const fi = r.liq ? byId(state.invoicesIn, r.liq.invoiceInId) : null; return `<tr>
+              <td>${can && r.agentId && r.comision != null ? `<input type="checkbox" data-comsel="${r.inv.id}" ${comSel.has(r.inv.id) ? 'checked' : ''}>` : ''}</td>
+              <td class="mono">${escapeHtml(r.inv.number || '—')}</td><td class="mono">${fmtDate(r.inv.date)}</td>
+              <td class="num">${fmtMoney(r.inv.amount)}</td><td class="num">${fmtMoney(r.base)}</td>
+              <td class="num">${r.pct == null ? '—' : String(r.pct).replace('.', ',')}</td><td class="num">${r.comision == null ? '—' : fmtMoney(r.comision)}</td>
+              <td>${comPill(r)}</td>
+              <td>${r.liq ? `<a href="#" data-comfra="${r.liq.invoiceInId}">${escapeHtml(fi ? 'Fra ' + (fi.number || '—') : '¿factura borrada?')}</a> · <a href="#" data-comundo="${r.inv.id}" title="Quitar esta factura de la liquidación">quitar</a>` : (r.aviso ? `<a href="#" data-comunav="${r.inv.id}" class="muted">quitar aviso</a>` : '')}</td></tr>`; }).join('')}`; }).join('')}`).join('')}
+        </tbody></table></div>
+      <div style="position:sticky;bottom:0;background:var(--surface);padding:10px 0;display:flex;gap:8px;flex-wrap:wrap;align-items:center;border-top:1px solid var(--border);margin-top:8px">
+        <span>${selRows.length} marcada(s) · comisión <strong class="mono">${fmtMoney(sum(selRows, r => r.comision))}</strong></span>
+        <button class="btn" id="comAviso" ${selRows.length ? '' : 'disabled'}>Marcar avisado hoy</button>
+        <button class="btn btn-primary" id="comLiq" ${selRows.length && selAgent.length === 1 ? '' : 'disabled'}>Liquidar con su factura</button>
+        ${selAgent.length > 1 ? '<span class="muted" style="font-size:12px">Marca facturas de un solo comisionista para liquidar.</span>' : ''}
+      </div>
+      <div class="muted" style="font-size:12px;margin-top:6px">Pasos: 1) cuando una factura sale «Cobrada · avisar», imprime el listado y envíaselo al comisionista; márcala «avisado». 2) Cuando te mande su factura, marca las facturas que cobra y pulsa «Liquidar». 3) Págale como cualquier factura de proveedor (pulsa el enlace de la factura).</div>
+    </div>`;
+
+  const $ = id => document.getElementById(id);
+  $('comAg').onchange = e => { comAgent = e.target.value; renderComisiones(); };
+  $('comEs').onchange = e => { comEstado = e.target.value; renderComisiones(); };
+  document.querySelectorAll('[data-comagent]').forEach(el => el.onclick = e => { if (e.target.dataset.comedit) return; comAgent = el.dataset.comagent; renderComisiones(); });
+  document.querySelectorAll('[data-comedit]').forEach(a => a.onclick = e => { e.preventDefault(); e.stopPropagation(); openEntityModal('supplier', a.dataset.comedit); });
+  document.querySelectorAll('[data-comsel]').forEach(c => c.onchange = () => { c.checked ? comSel.add(c.dataset.comsel) : comSel.delete(c.dataset.comsel); renderComisiones(); });
+  document.querySelectorAll('[data-compct]').forEach(b => b.onclick = () => openComPct(b.dataset.compct));
+  document.querySelectorAll('[data-comfra]').forEach(a => a.onclick = e => { e.preventDefault(); openPaymentsModal(a.dataset.comfra, 'invoicesIn'); });
+  document.querySelectorAll('[data-comundo]').forEach(a => a.onclick = e => { e.preventDefault(); comUndo(a.dataset.comundo); });
+  document.querySelectorAll('[data-comunav]').forEach(a => a.onclick = e => { e.preventDefault(); comNotice([a.dataset.comunav], false); });
+  document.querySelectorAll('[data-comalta]').forEach(b => b.onclick = () => openEntityModal('supplier', null, { name: b.dataset.comalta, ...(COM_CONOCIDOS[stripAcc(b.dataset.comalta)] || {}), sellerName: b.dataset.comalta, commissionAgent: true, paymentMethod: 'Transferencia' }));
+  document.querySelectorAll('[data-commark]').forEach(b => b.onclick = async () => { try { await db.collection('suppliers').doc(b.dataset.commark).update({ commissionAgent: true, sellerName: b.dataset.seller }); showToast('Marcado como comisionista'); } catch (e) { console.error(e); showToast('No se pudo guardar.'); } });
+  $('comNew').onclick = () => openEntityModal('supplier', null, { commissionAgent: true, paymentMethod: 'Transferencia' });
+  $('comAviso').onclick = () => comNotice(selRows.map(r => r.inv.id), true);
+  $('comLiq').onclick = () => openComLiq(selRows);
+  $('comPrint').onclick = () => comPrint(all, comAgent && !comAgent.startsWith('v:') ? comAgent : '');
+}
+
+/* % de la obra: se guarda en la obra (columna commissionPct); el comisionista también se fija en la obra */
+function openComPct(workId) {
+  const w = byId(state.works, workId); if (!w) return;
+  const ag = workAgent(w), ags = comAgents();
+  const root = document.getElementById('modalRoot');
+  root.innerHTML = `<div class="modal-overlay" id="cpOv"><div class="modal" style="max-width:420px"><h3>Comisión de la obra</h3>
+    <p class="field-hint"><strong>${escapeHtml(w.name)}</strong><br>${escapeHtml(byId(state.clients, w.clientId)?.name || '')}</p>
+    <form id="cpF">
+      <div class="form-row"><label>Comisionista</label><select id="cp_a"><option value="">— Sin comisión —</option>${ags.map(s => `<option value="${s.id}" ${s.id === ag.id ? 'selected' : ''}>${escapeHtml(s.name)}</option>`).join('')}</select></div>
+      <div class="form-row"><label>% de comisión (sobre la base sin IVA)</label><input type="number" step="0.01" id="cp_p" value="${workPct(w) ?? ''}" style="text-align:right"></div>
+      <p class="field-hint">Cambiar el % no toca lo ya liquidado: cada liquidación guarda el % que tenía.</p>
+      <div class="modal-actions"><button type="button" class="btn" id="cp_c">Cancelar</button><button type="submit" class="btn btn-primary">Guardar</button></div>
+    </form></div></div>`;
+  document.getElementById('cpOv').onclick = e => { if (e.target.id === 'cpOv') closeModal(); };
+  document.getElementById('cp_c').onclick = closeModal;
+  document.getElementById('cpF').onsubmit = async ev => {
+    ev.preventDefault();
+    const a = document.getElementById('cp_a').value, pRaw = document.getElementById('cp_p').value;
+    /* «Sin comisión» en una obra que traía vendedor en datt: se guarda «none» (el vendedor de datt no se borra) */
+    const patch = { commissionAgentId: a || (String(w.seller || '').trim() ? 'none' : ''), commissionPct: pRaw === '' ? '' : round2(num(pRaw)) };
+    try { await db.collection('works').doc(w.id).update(patch); showToast('Guardado'); } catch (e) { console.error(e); showToast('No se pudo guardar.'); }
+    closeModal();
+  };
+}
+
+/* «Avisado»: fecha en la ficha del comisionista, por factura de cliente */
+async function comNotice(invIds, on) {
+  const rows = comRows().filter(r => invIds.includes(r.inv.id) && r.agentId);
+  const byAg = {}; rows.forEach(r => (byAg[r.agentId] = byAg[r.agentId] || []).push(r.inv.id));
+  try {
+    for (const [agId, ids] of Object.entries(byAg)) {
+      const s = byId(state.suppliers, agId), n = { ...noticesOf(s) };
+      ids.forEach(id => { if (on) n[id] = todayISO(); else delete n[id]; });
+      await db.collection('suppliers').doc(agId).update({ commissionNotices: n });
+    }
+    showToast(on ? 'Marcado como avisado' : 'Aviso quitado'); comSel.clear();
+  } catch (e) { console.error(e); showToast('No se pudo guardar.'); }
+  setTimeout(render, 200);
+}
+
+/* Liquidar: las facturas marcadas pasan a una liquidación del comisionista, con su factura de proveedor (nueva o ya apuntada) */
+function openComLiq(rows) {
+  if (!rows.length) return;
+  const agId = rows[0].agentId, s = byId(state.suppliers, agId); if (!s) return;
+  const comision = round2(rows.reduce((t, r) => t + num(r.comision), 0)), base = round2(rows.reduce((t, r) => t + r.base, 0));
+  const usadas = new Set(liqsOf(s).map(l => l.invoiceInId));
+  const libres = state.invoicesIn.filter(i => i.supplierId === agId && !usadas.has(i.id)).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  const root = document.getElementById('modalRoot');
+  root.innerHTML = `<div class="modal-overlay" id="lqOv"><div class="modal" style="max-width:520px"><h3>Liquidar comisión · ${escapeHtml(s.name)}</h3>
+    <p class="field-hint">${rows.length} factura(s) de clientes · base ${fmtMoney(base)} · comisión <strong class="mono">${fmtMoney(comision)}</strong></p>
+    <form id="lqF">
+      <div class="form-row"><label>Su factura</label><select id="lq_m">
+        ${libres.map(i => `<option value="${i.id}">Ya apuntada: Fra ${escapeHtml(i.number || '—')} · ${fmtDate(i.date)} · ${fmtMoney(i.amount)}</option>`).join('')}
+        <option value="new" ${libres.length ? '' : 'selected'}>Apuntar una factura nueva</option></select></div>
+      <div id="lq_new">
+        <div class="form-row"><label>Nº de su factura</label><input id="lq_n"></div>
+        <div class="form-row"><label>Fecha de su factura</label><input type="date" id="lq_d" value="${todayISO()}"></div>
+        <div class="form-row"><label>IVA (%)</label><input type="number" step="0.01" id="lq_iva" value="21" style="text-align:right"></div>
+        <div class="form-row"><label>Retención IRPF (%)</label><input type="number" step="0.01" id="lq_irpf" value="15" style="text-align:right"></div>
+      </div>
+      <p class="field-hint" id="lq_tot"></p>
+      <div class="modal-actions"><button type="button" class="btn" id="lq_c">Cancelar</button><button type="submit" class="btn btn-primary">Guardar liquidación</button></div>
+    </form></div></div>`;
+  const $ = id => document.getElementById(id);
+  const total = () => round2(comision * (1 + num($('lq_iva').value) / 100 - num($('lq_irpf').value) / 100));
+  const sync = () => {
+    const isNew = $('lq_m').value === 'new'; $('lq_new').style.display = isNew ? '' : 'none';
+    if (isNew) $('lq_tot').innerHTML = `Total de su factura: comisión ${fmtMoney(comision)} + IVA − IRPF = <strong class="mono">${fmtMoney(total())}</strong>`;
+    else { const fi = byId(state.invoicesIn, $('lq_m').value), t = round2(comision * (1 + 0.21 - 0.15)), dif = round2(num(fi?.amount) - t);
+      $('lq_tot').innerHTML = `Con IVA 21 % y IRPF 15 %, lo marcado daría <strong class="mono">${fmtMoney(t)}</strong>; su factura es de ${fmtMoney(fi?.amount)}.` + (Math.abs(dif) > 0.05 ? ` <span style="color:var(--expense)">Diferencia ${fmtMoney(dif)}: revisa qué facturas incluye o su %.</span>` : ' Cuadra.'); }
+  };
+  ['lq_m', 'lq_iva', 'lq_irpf'].forEach(id => $(id).oninput = sync); $('lq_m').onchange = sync; sync();
+  $('lqOv').onclick = e => { if (e.target.id === 'lqOv') closeModal(); };
+  $('lq_c').onclick = closeModal;
+  $('lqF').onsubmit = async ev => {
+    ev.preventDefault();
+    let invoiceInId = $('lq_m').value, number = '', date = todayISO();
+    try {
+      if (invoiceInId === 'new') {
+        number = $('lq_n').value.trim(); date = $('lq_d').value;
+        if (!number || !isoOk(date)) return showToast('Pon el número y la fecha de su factura.');
+        const r = await db.collection('invoicesIn').add({ supplierId: agId, number, date, amount: total(), paymentMethod: s.paymentMethod || 'Transferencia', paid: false, paidDate: '', paidBank: '',
+          note: 'Comisiones: ' + rows.map(x => x.inv.number).join(', '), allocations: [] });
+        invoiceInId = r.id;
+      } else { const fi = byId(state.invoicesIn, invoiceInId); number = fi?.number || ''; date = fi?.date || date; }
+      const liq = { id: 'lq' + Date.now().toString(36), date, number, invoiceInId, ivaPct: num($('lq_iva').value), irpfPct: num($('lq_irpf').value),
+        items: rows.map(r => ({ invoiceOutId: r.inv.id, invoiceNumber: r.inv.number || '', workId: r.obra.id, base: r.base, pct: r.pct, amount: r.comision })) };
+      const n = { ...noticesOf(s) }; rows.forEach(r => delete n[r.inv.id]);
+      await db.collection('suppliers').doc(agId).update({ commissionLiquidations: [...liqsOf(s), liq], commissionNotices: n });
+      showToast('Liquidación guardada'); comSel.clear();
+    } catch (e) { console.error(e); showToast('No se pudo guardar.'); }
+    closeModal(); setTimeout(render, 200);
+  };
+}
+/* Quitar una factura de cliente de su liquidación (la factura del comisionista no se borra) */
+async function comUndo(invId) {
+  const s = comAgents().find(x => liqsOf(x).some(l => (l.items || []).some(it => it.invoiceOutId === invId))); if (!s) return;
+  const liqs = liqsOf(s).map(l => ({ ...l, items: (l.items || []).filter(it => it.invoiceOutId !== invId) })).filter(l => l.items.length);
+  try { await db.collection('suppliers').doc(s.id).update({ commissionLiquidations: liqs }); showToast('Quitada de la liquidación'); } catch (e) { console.error(e); showToast('No se pudo guardar.'); }
+  setTimeout(render, 200);
+}
+/* Listado para enviar al comisionista: sus obras y facturas con su estado */
+function comPrint(all, agId) {
+  if (!agId) return showToast('Elige primero un comisionista en el filtro.');
+  const s = byId(state.suppliers, agId), mine = all.filter(r => r.agentId === agId);
+  const txt = { pend: 'Pendiente de cobro', cobrada: 'Cobrada', avisada: 'Cobrada', liquidada: 'Liquidada', pagada: 'Pagada' };
+  const rows = [], obras = [...new Set(mine.map(r => r.obra.id))];
+  obras.forEach(oid => {
+    const rs = mine.filter(r => r.obra.id === oid), o = rs[0].obra;
+    rows.push({ group: escapeHtml(o.name + ' · ' + (byId(state.clients, o.clientId)?.name || '')), total: fmtMoney(rs.reduce((t, r) => t + num(r.comision), 0)) });
+    rs.forEach(r => rows.push([escapeHtml(r.inv.number || '—'), fmtDate(r.inv.date), fmtMoney(r.base), r.pct == null ? '—' : String(r.pct).replace('.', ',') + ' %', txt[r.estado] + (r.fechaCobro ? ' ' + fmtDate(r.fechaCobro) : ''), r.liq ? 'Fra ' + escapeHtml(r.liq.number || '') : '', r.comision == null ? '—' : fmtMoney(r.comision)]));
+  });
+  const porLiq = mine.filter(r => r.estado === 'cobrada' || r.estado === 'avisada').reduce((t, r) => t + num(r.comision), 0);
+  printDoc(listDoc('Comisiones · ' + (s?.name || ''), ['Nº factura', 'Fecha', 'Base', '%', 'Situación', 'Su factura', 'Comisión'], rows, `Cobrado y pendiente de liquidar: ${fmtMoney(porLiq)}`));
+}
+
 // ---------- db init & seed ----------
 async function initDb() {
   db = await claude.use('db');
@@ -1349,6 +1652,7 @@ function render() {
     case 'provision': return renderProvision();
     case 'balance': return renderBalance();
     case 'effects': return renderControl();
+    case 'comisiones': return renderComisiones();
     case 'import': return renderImport();
   }
 }
@@ -3804,6 +4108,8 @@ const ENTITY_CONFIG = {
       { key:'paymentMethod', label:'Forma de pago', type:'select', options: PAYMENT_METHODS },
       { key:'paymentTermDays', label:'Plazo de pago (días)', type:'number' },
       { key:'termRulesText', label:'Plazos distintos por serie de factura (opcional). Ej.: 99=60 Gasoil; 50=90 Suministros', type:'text' },
+      { key:'commissionAgent', label:'Es comisionista (sale en Comisiones)', type:'checkbox' },
+      { key:'sellerName', label:'Nombre con el que sale como vendedor en las obras (ej. SALVADOR GEREZ)', type:'text', showIf: d => d.commissionAgent },
       { key:'notes', label:'Notas', type:'textarea' },
     ]
   },
@@ -3820,6 +4126,8 @@ const ENTITY_CONFIG = {
       { key:'foremanPhone', label:'Teléfono del encargado', type:'text' },
       { key:'budget', label:'Presupuesto ofrecido (€) — se usa si no hay partidas detalladas', type:'number' },
       { key:'status', label:'Estado', type:'select', options: WORK_STATUSES },
+      { key:'commissionAgentId', label:'Comisionista que trajo la obra', type:'select', options: (d) => [{ value: '', label: d.seller && !NO_COMISION.includes(stripAcc(d.seller)) ? '— El vendedor de datt: ' + d.seller + ' —' : '— Sin comisión —' }, { value: 'none', label: 'Sin comisión' }, ...comAgents().map(s => ({ value: s.id, label: s.name }))] },
+      { key:'commissionPct', label:'% de comisión de esta obra (sobre la base sin IVA)', type:'number' },
       { key:'notes', label:'Notas', type:'textarea' },
     ]
   },
