@@ -2789,21 +2789,62 @@ function cfChartSvg(lim, steps) {
   const W = 760, H = 250, L = 64, R = 14, T = 14, B = 30, today = todayISO();
   const last = steps.length ? steps[steps.length - 1].d : dayjs().add(1, 'month').format('YYYY-MM-DD');
   const d0 = dayjs(today), span = Math.max(1, dayjs(last).add(5, 'day').diff(d0, 'day'));
-  const x = d => L + (W - L - R) * Math.min(1, Math.max(0, dayjs(d).diff(d0, 'day') / span)), maxY = Math.max(lim, steps.length ? steps[0].u0 : 0, 1);
+  const x = d => L + (W - L - R) * Math.min(1, Math.max(0, dayjs(d).diff(d0, 'day') / span)), maxY = Math.max(lim, 1);
   const y = v => T + (H - T - B) * (1 - v / maxY);
   const pts = [{ d: today, u: steps.length ? steps[0].u0 : 0 }, ...steps.map(s => ({ d: s.d, u: s.u }))];
   const path = f => pts.map((p, i) => (i === 0 ? `M${x(p.d).toFixed(1)},${y(f(p.u)).toFixed(1)}` : `H${x(p.d).toFixed(1)}V${y(f(p.u)).toFixed(1)}`)).join('') + `H${(W - R).toFixed(1)}`;
   const grid = [0, .25, .5, .75, 1].map(k => { const v = maxY * k; return `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--border)" stroke-width="1"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" font-size="11" fill="var(--ink-faint)">${fmtK(v)}</text>`; }).join('');
   let mt = '', m = d0.add(1, 'month').startOf('month');
   while (!m.isAfter(dayjs(last).add(5, 'day'))) { mt += `<line x1="${x(m)}" x2="${x(m)}" y1="${T}" y2="${H - B}" stroke="var(--border)" stroke-dasharray="2 3"/><text x="${x(m)}" y="${H - B + 16}" text-anchor="middle" font-size="11" fill="var(--ink-faint)">${m.format('MMM YY')}</text>`; m = m.add(1, 'month'); }
-  const dots = pts.map(p => `<circle cx="${x(p.d)}" cy="${y(p.u)}" r="3.5" fill="var(--expense)"><title>${fmtDate(p.d)} · utilizado ${fmtMoney(p.u)} · disponible ${fmtMoney(lim - p.u)}</title></circle><circle cx="${x(p.d)}" cy="${y(Math.max(0, lim - p.u))}" r="3.5" fill="var(--income)"><title>${fmtDate(p.d)} · disponible ${fmtMoney(lim - p.u)}</title></circle>`).join('');
+  const dots = pts.map(p => `<circle cx="${x(p.d)}" cy="${y(Math.max(0, lim - p.u))}" r="3.5" fill="${CF_FIXED[cfSel] || 'var(--income)'}"><title>${fmtDate(p.d)} · disponible ${fmtMoney(lim - p.u)} (utilizado ${fmtMoney(p.u)})</title></circle>`).join('');
   return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="Evolución de utilizado y disponible">
     ${grid}${mt}
     <line x1="${L}" x2="${W - R}" y1="${y(lim)}" y2="${y(lim)}" stroke="var(--ink-faint)" stroke-dasharray="6 4"/><text x="${W - R}" y="${y(lim) - 5}" text-anchor="end" font-size="11" fill="var(--ink-faint)">Límite ${fmtMoney(lim)}</text>
-    <path d="${path(u => u)}" fill="none" stroke="var(--expense)" stroke-width="2.5"/>
-    <path d="${path(u => Math.max(0, lim - u))}" fill="none" stroke="var(--income)" stroke-width="2.5"/>
+    <path d="${path(u => Math.max(0, lim - u))}" fill="none" stroke="${CF_FIXED[cfSel] || 'var(--income)'}" stroke-width="2.5"/>
     <text x="${L}" y="${H - B + 16}" text-anchor="start" font-size="11" fill="var(--ink-faint)">hoy</text>
     ${dots}</svg>`;
+}
+/* ---------- GRÁFICA CONJUNTA: disponible total de las líneas + disponible de cada una, desde una fecha (por defecto, hace 3 meses) ----------
+   Un confirming ocupa su línea desde la emisión hasta el cargo (si ya está pagado, hasta la fecha de pago).
+   Los confirmings antiguos sin línea asignada cuentan en el total, pero no en ninguna línea. */
+const CF_COLORS = ['#2980B9', '#E67E22', '#8E44AD', '#16A085', '#B03A2E'];
+const CF_FIXED = { DW0S: '#2980B9', CN0F: '#E67E22', CTNA: '#8E44AD' };
+let cfFrom = '';
+const cfEmit = p => isoOk(p.emissionDate) ? p.emissionDate : (isoOk(p.date) ? p.date : '0000-01-01');
+const cfRelease = p => p.paid && isoOk(p.paidDate) ? p.paidDate : cfCharge(p);
+const cfActive = (p, d) => cfEmit(p) <= d && d < cfRelease(p);
+function cfTotalCardHtml() {
+  const lines = cfLines().slice().sort((a, b) => num(b.limit) - num(a.limit)); if (!lines.length) return '';
+  const today = todayISO(), from = isoOk(cfFrom) ? cfFrom : dayjs().subtract(3, 'month').startOf('month').format('YYYY-MM-DD');
+  const effs = cfEffects().filter(p => cfRelease(p) > from && cfEmit(p) <= (cfRelease(p) === '9999-12-31' ? '9999-12-31' : cfRelease(p)));
+  const rel = effs.map(cfRelease).filter(d => d !== '9999-12-31');
+  const lastRel = rel.length ? rel.sort()[rel.length - 1] : today;
+  const to = dayjs(lastRel > today ? lastRel : today).add(5, 'day').format('YYYY-MM-DD');
+  const ev = [...new Set([from, today, ...effs.map(cfEmit), ...rel].filter(d => d >= from && d <= to))].sort();
+  const totLim = lines.reduce((t, b) => t + num(b.limit), 0);
+  const ser = [{ name: 'Total (' + lines.map(cfMnemo).join(' + ') + ')', color: 'var(--income)', w: 3.5, lim: totLim, f: p => true }]
+    .concat(lines.map((b, i) => ({ name: cfMnemo(b), color: CF_FIXED[cfMnemo(b)] || CF_COLORS[i % CF_COLORS.length], w: 2.2, lim: num(b.limit), f: p => p.confirmingLine === cfMnemo(b) })));
+  ser.forEach(sr => { sr.vals = ev.map(d => round2(sr.lim - effs.filter(p => sr.f(p) && cfActive(p, d)).reduce((t, p) => t + num(p.amount), 0))); });
+  const W = 760, H = 290, L = 64, R = 14, T = 14, B = 30, d0 = dayjs(from), span = Math.max(1, dayjs(to).diff(d0, 'day'));
+  const x = d => L + (W - L - R) * Math.min(1, Math.max(0, dayjs(d).diff(d0, 'day') / span)), y = v => T + (H - T - B) * (1 - Math.max(0, v) / totLim);
+  const path = vals => ev.map((d, i) => i === 0 ? `M${x(d).toFixed(1)},${y(vals[i]).toFixed(1)}` : `H${x(d).toFixed(1)}V${y(vals[i]).toFixed(1)}`).join('') + `H${(W - R).toFixed(1)}`;
+  const grid = [0, .25, .5, .75, 1].map(k => { const v = totLim * k; return `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--border)"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" font-size="11" fill="var(--ink-faint)">${fmtK(v)}</text>`; }).join('');
+  let mt = '', m = d0.startOf('month'); if (m.isBefore(d0)) m = m.add(1, 'month');
+  while (!m.isAfter(dayjs(to))) { mt += `<line x1="${x(m)}" x2="${x(m)}" y1="${T}" y2="${H - B}" stroke="var(--border)" stroke-dasharray="2 3"/><text x="${x(m)}" y="${H - B + 16}" text-anchor="middle" font-size="11" fill="var(--ink-faint)">${m.format('MMM YY')}</text>`; m = m.add(1, 'month'); }
+  const hoyX = x(today);
+  const tips = ev.map((d, i) => `<circle cx="${x(d)}" cy="${y(ser[0].vals[i])}" r="4" fill="var(--income)"><title>${fmtDate(d)}\n${ser.map(sr => sr.name + ': ' + fmtMoney(sr.vals[i])).join('\n')}</title></circle>`).join('');
+  const iHoy = ev.indexOf(today);
+  const sinLinea = effs.filter(p => !p.confirmingLine), sinTot = round2(sinLinea.reduce((t, p) => t + num(p.amount), 0));
+  return `<div class="card"><div class="card-head"><h2>Confirming: disponible total y por línea</h2>
+      <div style="font-size:12px">Desde <input type="date" id="cfFrom" value="${from}" style="padding:3px 6px"></div></div>
+    <div style="display:flex;flex-wrap:wrap;gap:14px;font-size:12px;margin-bottom:6px">${ser.map((sr, k) => `<span><span style="display:inline-block;width:16px;height:${k === 0 ? 4 : 3}px;background:${sr.color};vertical-align:middle"></span> ${escapeHtml(sr.name)} · hoy <strong>${fmtMoney(sr.vals[iHoy])}</strong> <span class="muted">de ${fmtMoney(sr.lim)}</span></span>`).join('')}</div>
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="Disponible total y por línea de confirming">
+      ${grid}${mt}
+      <line x1="${hoyX}" x2="${hoyX}" y1="${T}" y2="${H - B}" stroke="var(--ink)" stroke-width="1.5"/><text x="${hoyX + 4}" y="${T + 10}" font-size="11" font-weight="600" fill="var(--ink)">HOY</text>
+      ${ser.slice(1).map(sr => `<path d="${path(sr.vals)}" fill="none" stroke="${sr.color}" stroke-width="${sr.w}"/>`).join('')}
+      <path d="${path(ser[0].vals)}" fill="none" stroke="${ser[0].color}" stroke-width="${ser[0].w}"/>
+      ${tips}</svg>
+    <div class="muted" style="margin-top:6px">A la izquierda de HOY, lo que pasó: baja con cada confirming emitido y sube con cada cargo. A la derecha, lo que se irá liberando si no se emiten más. Pasa el ratón por los puntos verdes para ver los importes de ese día.${sinLinea.length ? ` <span style="color:var(--warn)">${sinLinea.length} confirming(s) de este periodo (${fmtMoney(sinTot)}) no tienen línea asignada: cuentan en el total pero en ninguna línea.</span>` : ''}</div></div>`;
 }
 function confirmingCardHtml() {
   const lines = cfLines(); if (!lines.length) return '';
@@ -2829,7 +2870,7 @@ function confirmingCardHtml() {
       <div class="kpi"><div class="label">Próxima liberación</div><div class="value">${steps.length ? fmtMoney(steps[0].out) : '—'}</div><div class="muted">${steps.length ? 'el ' + fmtDate(steps[0].d) : 'nada pendiente'}</div></div>
     </div>
     ${lb ? `<div class="muted" style="margin-bottom:8px">Banco (${fmtDate(lb.date)}): dispuesto ${fmtMoney(lb.amount)}${Math.abs(diff) > 1 ? ` · <span style="color:var(--warn);font-weight:600">⚠ el panel da ${fmtMoney(used0)} (diferencia ${fmtMoney(diff)}): falta algún confirming por apuntar o por asignar a ${cfSel}</span>` : ' · <span style="color:var(--income)">cuadra con el panel ✓</span>'}</div>` : ''}
-    <div style="display:flex;gap:16px;font-size:12px;margin-bottom:4px"><span><span style="display:inline-block;width:14px;height:3px;background:var(--expense);vertical-align:middle"></span> Utilizado</span><span><span style="display:inline-block;width:14px;height:3px;background:var(--income);vertical-align:middle"></span> Disponible</span><span class="muted">(suponiendo que no se emiten más confirmings)</span></div>
+    <div style="display:flex;gap:16px;font-size:12px;margin-bottom:4px"><span><span style="display:inline-block;width:14px;height:3px;background:${CF_FIXED[cfSel] || 'var(--income)'};vertical-align:middle"></span> Disponible ${cfSel}</span><span class="muted">(desde hoy, suponiendo que no se emiten más confirmings)</span></div>
     ${cfChartSvg(lim, steps)}
     ${Object.keys(months).length ? `<div class="muted" style="margin:8px 0 4px">Se libera por meses: ${Object.keys(months).map(k => `<strong>${monthLabel(k)}</strong> ${fmtMoney(months[k])}`).join(' · ')}</div>` : ''}
     <div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>Fecha de cargo (se libera)</th><th>Vencimiento</th><th>Proveedor</th><th>Factura</th><th style="text-align:right">Importe</th><th style="text-align:right">Disponible después</th></tr></thead><tbody>
@@ -2848,6 +2889,7 @@ function confirmingCardHtml() {
     <div class="muted" style="margin-top:6px">Al emitir un confirming (desde la factura o desde la remesa) elige la línea: así el disponible se actualiza solo. Si el banco aplaza el cargo, cambia aquí la fecha de cargo.</div></div>`;
 }
 function bindConfirmingCard() {
+  const cff = document.getElementById('cfFrom'); if (cff) cff.onchange = () => { if (isoOk(cff.value)) { cfFrom = cff.value; renderBanks(); } };
   document.querySelectorAll('[data-cfsel]').forEach(b => b.onclick = () => { cfSel = b.dataset.cfsel; renderBanks(); });
   document.querySelectorAll('[data-cfcharge]').forEach(i => i.onchange = async () => { if (!isoOk(i.value)) return; try { await db.collection('invoiceInPayments').doc(i.dataset.cfcharge).update({ chargeDate: i.value }); showToast('Fecha de cargo guardada'); } catch (e) { console.error(e); showToast('No se pudo guardar.'); } });
   document.querySelectorAll('[data-cfline]').forEach(s => s.onchange = async () => { if (!s.value) return; try { await db.collection('invoiceInPayments').doc(s.dataset.cfline).update({ confirmingLine: s.value }); showToast('Asignado a ' + s.value); } catch (e) { console.error(e); showToast('No se pudo guardar.'); } });
@@ -2905,6 +2947,7 @@ function renderBanks() {
       </tbody></table></div>
       <div class="muted" style="margin-top:6px">Las transferencias (cobradas y pagadas) y los gastos sin banco indicado se asignan al banco principal. El saldo que anotas es siempre el que marca la cuenta en esa fecha.</div></div>
     ${creditCardHtml()}
+    ${cfTotalCardHtml()}
     ${confirmingCardHtml()}
     <div class="card"><h2>Remesas</h2><div class="table-wrap"><table>
       <thead><tr><th>Fecha</th><th>Banco</th><th>Efectos</th><th>Importe total</th><th>Estado</th></tr></thead><tbody>
