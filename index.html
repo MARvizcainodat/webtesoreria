@@ -777,9 +777,25 @@ function workCostDetail(workId) {
   const partidas = round2(conCoste.reduce((s, i) => s + round2(num(i.quantity) * num(i.unitCost)), 0));
   const al = workAllocs(workId), material = round2(al.filter(a => a.kind === 'material').reduce((s, a) => s + a.base, 0)), otros = round2(al.filter(a => a.kind === 'otros').reduce((s, a) => s + a.base, 0));
   const usaTarifa = conCoste.length > 0;
-  return { partidas, material, otros, usaTarifa, nConCoste: conCoste.length, nSinCoste: items.length - conCoste.length, total: round2(material + otros) }; /* coste = facturas de proveedor asignadas a la obra (en dinero); las partidas con precio de compra solo sirven de referencia */
+  const pt = workPortes(workId);
+  return { partidas, material, otros, portes: pt.total, nPortes: pt.n, nPortesSinImporte: pt.sinImporte, usaTarifa, nConCoste: conCoste.length, nSinCoste: items.length - conCoste.length, total: round2(material + otros + pt.total) }; /* coste = facturas de proveedor asignadas a la obra (en dinero); las partidas con precio de compra solo sirven de referencia */
 }
 function workCostBase(workId) { return workCostDetail(workId).total; }
+/* Portes de los transportistas apuntados en la consola dentro de cada albarán (transporte.importe = porte + recargo, sin IVA).
+   Se suman al coste de la obra. Se cuentan una sola vez, en la obra madre, con los albaranes de toda la familia
+   (obra + presupuestos), para que un albarán que se parezca a dos presupuestos no salga dos veces.
+   Las facturas de los transportistas no se asignan a obras, así que no hay doble cuenta. */
+function workPortes(workId) {
+  const w = byId(state.works, workId);
+  if (!w || isBudgetDoc(w)) return { total: 0, n: 0, sinImporte: 0, lista: [] };
+  const lista = [], vistos = new Set(); let sinImporte = 0;
+  albaranesDeObra(familyIds(workId)).forEach(a => {
+    const t = a.transporte; if (!t || !t.transportista || vistos.has(a.id)) return; vistos.add(a.id);
+    if (/PROPIO/i.test(t.transportista)) return;                      /* camión propio: no hay factura */
+    if (num(t.importe) > 0) lista.push({ a, t, importe: round2(num(t.importe)) }); else sinImporte++;
+  });
+  return { total: round2(lista.reduce((s, x) => s + x.importe, 0)), n: lista.length, sinImporte, lista };
+}
 function workInvoicedBase(workId) { return state.invoicesOut.filter(i=>i.workId===workId).reduce((s,i)=>s+baseOf(i),0); }
 /* Precio de compra de la tarifa pasado a la unidad de la partida: m² → ml con el ancho, m² → ud con largo × ancho, ml → ud con el largo. */
 function tariffCostFor(p, d) {
@@ -3235,7 +3251,7 @@ function renderWorks() {
     return { w, facturado, coste, budget, beneficio: facturado - coste, over: famOver(w.id), pptos: obraBudgets(w.id).map(b => [b.name, b.budgetNumber].join(' ')).join(' ') };
   });
   document.getElementById('main').innerHTML = `
-    <div class="topbar"><div><h1>Obras</h1><div class="subtitle">Presupuesto, facturación y coste por obra · importes sin IVA · el coste sale del precio de compra de las partidas más lo imputado de facturas de proveedor</div></div>
+    <div class="topbar"><div><h1>Obras</h1><div class="subtitle">Presupuesto, facturación y coste por obra · importes sin IVA · el coste sale de las facturas de proveedor imputadas más los portes apuntados en los albaranes</div></div>
       <button class="btn btn-primary" id="addWork">+ Nueva obra</button></div>
     <div class="card">${searchBar('qWork', 'Buscar obra: nombre, cliente, dirección, encargado…')}<div class="table-wrap"><table id="qWorkTable">
       <thead><tr><th>Obra</th><th>Cliente</th><th>Estado</th><th>Presupuesto</th><th>Facturado</th><th>Coste</th><th>Beneficio</th></tr></thead>
@@ -3282,7 +3298,7 @@ function renderWorkDetail(id) {
       ${budget ? `<div class="kpi"><div class="label">Presupuesto ofrecido</div><div class="value">${fmtMoney(budget)}</div></div>` : ''}
       <div class="kpi"><div class="label">Facturado al cliente (sin IVA)</div><div class="value income">${fmtMoney(facturado)}</div></div>
       <div class="kpi"><div class="label">Coste (sin IVA)</div><div class="value expense">${fmtMoney(coste)}</div></div>
-      <div class="kpi"><div class="label">Facturado − facturas de proveedor (sin IVA)</div><div class="value">${fmtMoney(facturado-coste)}</div><div class="muted" style="font-size:11px">provisional: la factura del proveedor suele llegar antes que la venta</div></div>
+      <div class="kpi"><div class="label">Facturado − coste (sin IVA)</div><div class="value">${fmtMoney(facturado-coste)}</div><div class="muted" style="font-size:11px">provisional: la factura del proveedor suele llegar antes que la venta</div></div>
       ${unitProfit.n?`<div class="kpi"><div class="label">Beneficio por partidas (venta − compra) × cantidad</div><div class="value" style="color:${unitProfit.total>=0?'var(--income)':'var(--expense)'}">${fmtMoney(unitProfit.total)}</div></div>`:''}
     </div>
     ${esPpto ? '' : `<div class="card">
@@ -3294,7 +3310,9 @@ function renderWorkDetail(id) {
     </div>`}
     <div class="card"><div class="muted" style="font-size:12.5px">
       <strong>Cómo sale el coste${pptos.length ? ' (solo las partidas propias de la obra; cada presupuesto tiene el suyo)' : ''}:</strong>
-      material y otros gastos según las <strong>facturas de proveedor asignadas a la obra</strong> (en dinero): material <strong>${fmtMoney(cd.material)}</strong> + otros (portes, colocación…) <strong>${fmtMoney(cd.otros)}</strong> = <strong>${fmtMoney(cd.total)}</strong>.
+      material y otros gastos según las <strong>facturas de proveedor asignadas a la obra</strong> (en dinero): material <strong>${fmtMoney(cd.material)}</strong> + otros (colocación…) <strong>${fmtMoney(cd.otros)}</strong>${esPpto ? '' : ` + <strong>portes de transportistas</strong> según albaranes <strong>${fmtMoney(cd.portes)}</strong> (${cd.nPortes} porte${cd.nPortes === 1 ? '' : 's'})`} = <strong>${fmtMoney(cd.total)}</strong>.
+      ${!esPpto && cd.nPortesSinImporte ? `<br><span style="color:var(--warn)">${cd.nPortesSinImporte} albarán(es) de esta obra tienen transportista pero aún no tienen el importe del porte apuntado en la consola.</span>` : ''}
+      ${esPpto ? '<br><span class="muted">Los portes se suman en la obra madre, no en cada presupuesto.</span>' : ''}
       ${cd.partidas ? `<br><span class="muted">Referencia: según el precio de compra de ${cd.nConCoste} partida(s) el material saldría por ${fmtMoney(cd.partidas)} (no se suma).</span>` : ''}
     </div></div>
     ${servidoHtml(fam)}
