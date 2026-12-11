@@ -1192,13 +1192,14 @@ function openEmitEffectForm(invoiceId, back) {
       <div class="form-row"><label>Importe (€)</label><input type="number" step="0.01" inputmode="decimal" id="em_a" value="${pend.toFixed(2)}" style="text-align:right"></div>
       <div class="form-row"><label>Nº de <span id="em_nl">pagaré</span></label><input id="em_n" value="${escapeHtml(lastNum(method0))}" placeholder="5.267.972"></div>
       <div class="form-row"><label>Banco que lo emite</label><select id="em_b">${banks.map(o => `<option ${o.label === defBk ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}</select></div>
+      <div class="form-row" id="em_lBox"><label>Línea de confirming</label><select id="em_l"><option value="">— Elegir —</option>${cfLines().map(b => { const c = cfMnemo(b); return `<option value="${c}">${c} · disponible ${fmtMoney(cfAvail(c))}</option>`; }).join('')}</select></div>
       <div class="form-row"><label>Fecha de emisión</label><input type="date" id="em_e" value="${todayISO()}"></div>
       <div class="form-row"><label>Vencimiento</label><input type="date" id="em_v" value="${isoOk(plan.dueDate) ? plan.dueDate : ''}"></div>
       <div class="form-row checkline" id="em_pBox"><input type="checkbox" id="em_p" checked><label for="em_p">Imprimir el pagaré al guardar (papel continuo Santander, como sobre DL)</label></div>
       <div class="modal-actions"><button type="button" class="btn" id="em_c">Cancelar</button><button type="submit" class="btn btn-primary">Guardar</button></div>
     </form></div></div>`;
   const $ = id => document.getElementById(id);
-  const sync = () => { const m = $('em_m').value; $('em_nl').textContent = m === 'Confirming' ? 'confirming' : m === 'Cheque' ? 'cheque' : 'pagaré'; $('em_pBox').style.display = canPrintPagare({ method: m, issuingBank: $('em_b').value }) ? '' : 'none'; };
+  const sync = () => { const m = $('em_m').value; $('em_nl').textContent = m === 'Confirming' ? 'confirming' : m === 'Cheque' ? 'cheque' : 'pagaré'; $('em_pBox').style.display = canPrintPagare({ method: m, issuingBank: $('em_b').value }) ? '' : 'none'; $('em_lBox').style.display = m === 'Confirming' && cfLines().length ? '' : 'none'; };
   $('em_m').onchange = () => { if (!$('em_n').value) $('em_n').value = lastNum($('em_m').value); sync(); };
   $('em_b').onchange = sync; sync();
   $('emOv').onclick = e => { if (e.target.id === 'emOv') goBack(); };
@@ -1209,7 +1210,10 @@ function openEmitEffectForm(invoiceId, back) {
     if (!(amount > 0)) return showToast('Pon el importe.');
     if (amount > pend + 0.005) return showToast(`El importe supera lo que falta por cubrir (${fmtMoney(pend)}).`);
     if (!isoOk(em) || !isoOk(due)) return showToast('Pon la fecha de emisión y el vencimiento.');
-    const data = { invoiceId, amount, date: em, emissionDate: em, dueDate: due, method, effectNumber: $('em_n').value.trim(), issuingBank: $('em_b').value,
+    const cfL = method === 'Confirming' ? $('em_l').value : '';
+    if (method === 'Confirming' && cfLines().length && !cfL) return showToast('Elige la línea de confirming.');
+    if (cfL && amount > cfAvail(cfL) + 0.005 && !confirm(`La línea ${cfL} solo tiene ${fmtMoney(cfAvail(cfL))} disponibles. ¿Guardar igualmente?`)) return;
+    const data = { invoiceId, amount, date: em, emissionDate: em, dueDate: due, method, effectNumber: $('em_n').value.trim(), issuingBank: $('em_b').value, ...(cfL ? { confirmingLine: cfL } : {}),
       note: '', resto: false, paid: false, paidDate: '', paidBank: '' };
     const imprimir = $('em_pBox').style.display !== 'none' && $('em_p').checked;
     try {
@@ -1935,7 +1939,7 @@ function renderRemesa() {
       <div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-end">
         <div><div class="muted" style="font-size:12px">Fecha de ejecución de las transferencias</div><input type="date" id="remExec" value="${remExec}" style="${sel}"></div>
         <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" id="remJuntar" ${remJuntar ? 'checked' : ''}> Una sola transferencia por proveedor</label>
-        <div><div class="muted" style="font-size:12px">Línea de confirming</div><select id="remLinea" style="${sel}">${REM_LINEAS.map(o => `<option value="${o[0]}" ${o[0] === remLinea ? 'selected' : ''}>${o[1]}</option>`).join('')}</select></div>
+        <div><div class="muted" style="font-size:12px">Línea de confirming</div><select id="remLinea" style="${sel}">${REM_LINEAS.map(o => `<option value="${o[0]}" ${o[0] === remLinea ? 'selected' : ''}>${o[1]}${o[0] && cfAvail(o[0]) !== null ? ' · disponible ' + fmtMoney(cfAvail(o[0])) : ''}</option>`).join('')}</select></div>
         <div style="margin-left:auto;display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn btn-primary" id="remDlTr" ${okTr ? '' : 'disabled'}>Descargar transferencias</button>
           <button class="btn btn-primary" id="remDlCf" ${okCf ? '' : 'disabled'}>Descargar confirming</button>
@@ -2017,7 +2021,7 @@ function remAskApuntar(method, lines, r) {
       for (const l of simples) {
         const base = { invoiceId: l.invoiceId, remesa: r.nombre, amount: round2(num(l.amount)), date: hoy, paid: false, paidDate: '', paidBank: '' };
         await db.collection('invoiceInPayments').add(isCf
-          ? { ...base, method: 'Confirming', dueDate: remSel[remKey(l)].due, emissionDate: hoy, issuingBank: 'B SANTANDER', note: `Confirming Santander${remLinea ? ' línea ' + lin[0] : ''} · fichero ${r.nombre}` }
+          ? { ...base, method: 'Confirming', dueDate: remSel[remKey(l)].due, emissionDate: hoy, issuingBank: 'B SANTANDER', confirmingLine: remLinea || '', note: `Confirming Santander${remLinea ? ' línea ' + lin[0] : ''} · fichero ${r.nombre}` }
           : { ...base, method: 'Transferencia', dueDate: remExec, note: `Transferencia Santander · fichero ${r.nombre}` });
         delete remSel[remKey(l)];
       }
@@ -2767,10 +2771,94 @@ function loanInfo(e) {
   }
   return e.installmentsRemaining ? `${e.installmentsRemaining} cuotas (dato antiguo: indica la fecha del último plazo)` : '—';
 }
-/* Líneas de descuento, confirming y tarjetas: límite − dispuesto (último anotado) = disponible */
+/* ---------- LÍNEAS DE CONFIRMING (cada una por sus siglas: DW0S, CN0F, CTNA…) ----------
+   Utilizado = confirmings emitidos con esa línea que el banco aún no ha cargado.
+   Se liberan en la FECHA DE CARGO (no la de vencimiento: si el banco aplaza el cargo, la línea sigue ocupada).
+   Sin fecha de cargo apuntada se usa el vencimiento. */
+const cfMnemo = b => !b ? '' : (b.mnemo || ((b.name || '').match(/\b([A-Z0-9]{4})\b/) || [])[1] || '');
+const cfLines = () => creditLines().filter(b => b.type === 'confirming' && cfMnemo(b));
+const cfCharge = p => isoOk(p.chargeDate) ? p.chargeDate : (isoOk(p.dueDate) ? p.dueDate : '9999-12-31');
+const cfEffects = () => state.invoiceInPayments.filter(p => p.method === 'Confirming' && !(p.resto && !p.paid));
+const cfStillUsed = (p, d) => cfCharge(p) > d && !(p.paid && isoOk(p.paidDate) && p.paidDate <= d);
+function cfUsed(code, d) { d = d || todayISO(); return round2(cfEffects().filter(p => p.confirmingLine === code && cfStillUsed(p, d)).reduce((s, p) => s + num(p.amount), 0)); }
+function cfAvail(code) { const b = cfLines().find(x => cfMnemo(x) === code); return b ? round2(num(b.limit) - cfUsed(code)) : null; }
+const cfWho = p => { const inv = byId(state.invoicesIn, p.invoiceId || p.allocations?.[0]?.invoiceId); return { sup: byId(state.suppliers, p.supplierId || inv?.supplierId)?.name || '—', num: isGrpPay(p) ? grpInvoiceNumbers(p, false) : (inv?.number || '—') }; };
+let cfSel = '';
+/* gráfica en escalera: curva utilizado (rojo) y disponible (verde) desde hoy hasta la última liberación */
+function cfChartSvg(lim, steps) {
+  const W = 760, H = 250, L = 64, R = 14, T = 14, B = 30, today = todayISO();
+  const last = steps.length ? steps[steps.length - 1].d : dayjs().add(1, 'month').format('YYYY-MM-DD');
+  const d0 = dayjs(today), span = Math.max(1, dayjs(last).add(5, 'day').diff(d0, 'day'));
+  const x = d => L + (W - L - R) * Math.min(1, Math.max(0, dayjs(d).diff(d0, 'day') / span)), maxY = Math.max(lim, steps.length ? steps[0].u0 : 0, 1);
+  const y = v => T + (H - T - B) * (1 - v / maxY);
+  const pts = [{ d: today, u: steps.length ? steps[0].u0 : 0 }, ...steps.map(s => ({ d: s.d, u: s.u }))];
+  const path = f => pts.map((p, i) => (i === 0 ? `M${x(p.d).toFixed(1)},${y(f(p.u)).toFixed(1)}` : `H${x(p.d).toFixed(1)}V${y(f(p.u)).toFixed(1)}`)).join('') + `H${(W - R).toFixed(1)}`;
+  const grid = [0, .25, .5, .75, 1].map(k => { const v = maxY * k; return `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--border)" stroke-width="1"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" font-size="11" fill="var(--ink-faint)">${fmtK(v)}</text>`; }).join('');
+  let mt = '', m = d0.add(1, 'month').startOf('month');
+  while (!m.isAfter(dayjs(last).add(5, 'day'))) { mt += `<line x1="${x(m)}" x2="${x(m)}" y1="${T}" y2="${H - B}" stroke="var(--border)" stroke-dasharray="2 3"/><text x="${x(m)}" y="${H - B + 16}" text-anchor="middle" font-size="11" fill="var(--ink-faint)">${m.format('MMM YY')}</text>`; m = m.add(1, 'month'); }
+  const dots = pts.map(p => `<circle cx="${x(p.d)}" cy="${y(p.u)}" r="3.5" fill="var(--expense)"><title>${fmtDate(p.d)} · utilizado ${fmtMoney(p.u)} · disponible ${fmtMoney(lim - p.u)}</title></circle><circle cx="${x(p.d)}" cy="${y(Math.max(0, lim - p.u))}" r="3.5" fill="var(--income)"><title>${fmtDate(p.d)} · disponible ${fmtMoney(lim - p.u)}</title></circle>`).join('');
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="Evolución de utilizado y disponible">
+    ${grid}${mt}
+    <line x1="${L}" x2="${W - R}" y1="${y(lim)}" y2="${y(lim)}" stroke="var(--ink-faint)" stroke-dasharray="6 4"/><text x="${W - R}" y="${y(lim) - 5}" text-anchor="end" font-size="11" fill="var(--ink-faint)">Límite ${fmtMoney(lim)}</text>
+    <path d="${path(u => u)}" fill="none" stroke="var(--expense)" stroke-width="2.5"/>
+    <path d="${path(u => Math.max(0, lim - u))}" fill="none" stroke="var(--income)" stroke-width="2.5"/>
+    <text x="${L}" y="${H - B + 16}" text-anchor="start" font-size="11" fill="var(--ink-faint)">hoy</text>
+    ${dots}</svg>`;
+}
+function confirmingCardHtml() {
+  const lines = cfLines(); if (!lines.length) return '';
+  if (!lines.some(b => cfMnemo(b) === cfSel)) cfSel = cfMnemo(lines[0]);
+  const b = lines.find(x => cfMnemo(x) === cfSel), lim = num(b.limit), today = todayISO();
+  const pend = cfEffects().filter(p => p.confirmingLine === cfSel && cfStillUsed(p, today)).sort((p, q) => cfCharge(p) < cfCharge(q) ? -1 : 1);
+  const used0 = round2(pend.reduce((s, p) => s + num(p.amount), 0));
+  /* agrupar por fecha de cargo: cada fecha es un escalón de la gráfica */
+  const byDate = {}; pend.forEach(p => { const d = cfCharge(p); (byDate[d] = byDate[d] || []).push(p); });
+  let u = used0; const steps = Object.keys(byDate).sort().map(d => { const out = round2(byDate[d].reduce((s, p) => s + num(p.amount), 0)); const s = { d, u0: u, out }; u = round2(u - out); s.u = u; return s; });
+  const months = {}; steps.forEach(s => { const k = s.d.slice(0, 7); months[k] = round2((months[k] || 0) + s.out); });
+  const lb = state.bankBalances.filter(x => x.bankId === b.id && x.date).sort((p, q) => p.date < q.date ? 1 : -1)[0];
+  const diff = lb ? round2(num(lb.amount) - used0) : null;
+  const sinLinea = cfEffects().filter(p => !p.confirmingLine && cfStillUsed(p, today)).sort((p, q) => cfCharge(p) < cfCharge(q) ? -1 : 1);
+  const lineOpts = sel => `<option value="">— Línea —</option>` + lines.map(x => `<option value="${cfMnemo(x)}" ${cfMnemo(x) === sel ? 'selected' : ''}>${cfMnemo(x)}</option>`).join('');
+  return `<div class="card" id="cfCard"><div class="card-head"><h2>Líneas de confirming</h2>
+      <div>${lines.map(x => { const c = cfMnemo(x), av = cfAvail(c); return `<button class="btn btn-sm ${c === cfSel ? 'btn-primary' : ''}" data-cfsel="${c}" title="${escapeHtml(x.name)}">${c} <span style="opacity:.8">· ${fmtMoney(av)}</span></button>`; }).join(' ')}</div></div>
+    <div class="muted" style="margin:-4px 0 10px">${escapeHtml(b.name)}${b.notes ? ' · ' + escapeHtml(b.notes) : ''}</div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:12px">
+      <div class="kpi"><div class="label">Límite</div><div class="value">${fmtMoney(lim)}</div></div>
+      <div class="kpi"><div class="label">Utilizado hoy</div><div class="value" style="color:var(--expense)">${fmtMoney(used0)}</div><div class="muted">${pend.length} confirming(s) sin cargar</div></div>
+      <div class="kpi"><div class="label">Disponible hoy</div><div class="value" style="${signStyle(lim - used0)}">${fmtMoney(lim - used0)}</div><div class="muted">lo máximo para un confirming nuevo</div></div>
+      <div class="kpi"><div class="label">Próxima liberación</div><div class="value">${steps.length ? fmtMoney(steps[0].out) : '—'}</div><div class="muted">${steps.length ? 'el ' + fmtDate(steps[0].d) : 'nada pendiente'}</div></div>
+    </div>
+    ${lb ? `<div class="muted" style="margin-bottom:8px">Banco (${fmtDate(lb.date)}): dispuesto ${fmtMoney(lb.amount)}${Math.abs(diff) > 1 ? ` · <span style="color:var(--warn);font-weight:600">⚠ el panel da ${fmtMoney(used0)} (diferencia ${fmtMoney(diff)}): falta algún confirming por apuntar o por asignar a ${cfSel}</span>` : ' · <span style="color:var(--income)">cuadra con el panel ✓</span>'}</div>` : ''}
+    <div style="display:flex;gap:16px;font-size:12px;margin-bottom:4px"><span><span style="display:inline-block;width:14px;height:3px;background:var(--expense);vertical-align:middle"></span> Utilizado</span><span><span style="display:inline-block;width:14px;height:3px;background:var(--income);vertical-align:middle"></span> Disponible</span><span class="muted">(suponiendo que no se emiten más confirmings)</span></div>
+    ${cfChartSvg(lim, steps)}
+    ${Object.keys(months).length ? `<div class="muted" style="margin:8px 0 4px">Se libera por meses: ${Object.keys(months).map(k => `<strong>${monthLabel(k)}</strong> ${fmtMoney(months[k])}`).join(' · ')}</div>` : ''}
+    <div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>Fecha de cargo (se libera)</th><th>Vencimiento</th><th>Proveedor</th><th>Factura</th><th style="text-align:right">Importe</th><th style="text-align:right">Disponible después</th></tr></thead><tbody>
+      ${pend.length === 0 ? `<tr><td colspan="6" class="empty">No hay confirmings pendientes de cargo en ${cfSel}.</td></tr>` : ''}
+      ${(() => { let acc = used0; return pend.map(p => { acc = round2(acc - num(p.amount)); const w = cfWho(p), apl = isoOk(p.chargeDate) && isoOk(p.dueDate) && p.chargeDate > p.dueDate; return `<tr>
+        <td><input type="date" data-cfcharge="${p.id}" value="${isoOk(p.chargeDate) ? p.chargeDate : (isoOk(p.dueDate) ? p.dueDate : '')}" style="padding:3px 6px" title="Fecha en que el banco lo carga y la línea se libera">${apl ? ' <span class="pill pill-warn" title="El banco aplaza el cargo después del vencimiento">aplazado</span>' : ''}</td>
+        <td class="mono">${fmtDate(p.dueDate)}</td><td>${escapeHtml(w.sup)}</td><td class="mono">${escapeHtml(w.num)}</td>
+        <td class="num">${fmtMoney(p.amount)}</td><td class="num" style="color:var(--income)">${fmtMoney(lim - acc)}</td></tr>`; }).join(''); })()}
+    </tbody></table></div>
+    ${sinLinea.length ? `<div style="margin-top:14px;padding:10px;border:1px solid var(--warn);border-radius:8px;background:var(--warn-bg)">
+      <strong>⚠ ${sinLinea.length} confirming(s) sin línea asignada (${fmtMoney(sinLinea.reduce((s, p) => s + num(p.amount), 0))})</strong>
+      <div class="muted" style="margin:2px 0 6px">No cuentan en ninguna línea hasta que les pongas la suya (sale en el PDF «Información de tus facturas» del Santander).</div>
+      <div class="table-wrap"><table><thead><tr><th>Proveedor</th><th>Factura</th><th>Vencimiento</th><th style="text-align:right">Importe</th><th>Línea</th></tr></thead><tbody>
+      ${sinLinea.map(p => { const w = cfWho(p); return `<tr><td>${escapeHtml(w.sup)}</td><td class="mono">${escapeHtml(w.num)}</td><td class="mono">${fmtDate(p.dueDate)}</td><td class="num">${fmtMoney(p.amount)}</td><td><select data-cfline="${p.id}" style="padding:3px 6px">${lineOpts('')}</select></td></tr>`; }).join('')}
+      </tbody></table></div></div>` : ''}
+    <div class="muted" style="margin-top:6px">Al emitir un confirming (desde la factura o desde la remesa) elige la línea: así el disponible se actualiza solo. Si el banco aplaza el cargo, cambia aquí la fecha de cargo.</div></div>`;
+}
+function bindConfirmingCard() {
+  document.querySelectorAll('[data-cfsel]').forEach(b => b.onclick = () => { cfSel = b.dataset.cfsel; renderBanks(); });
+  document.querySelectorAll('[data-cfcharge]').forEach(i => i.onchange = async () => { if (!isoOk(i.value)) return; try { await db.collection('invoiceInPayments').doc(i.dataset.cfcharge).update({ chargeDate: i.value }); showToast('Fecha de cargo guardada'); } catch (e) { console.error(e); showToast('No se pudo guardar.'); } });
+  document.querySelectorAll('[data-cfline]').forEach(s => s.onchange = async () => { if (!s.value) return; try { await db.collection('invoiceInPayments').doc(s.dataset.cfline).update({ confirmingLine: s.value }); showToast('Asignado a ' + s.value); } catch (e) { console.error(e); showToast('No se pudo guardar.'); } });
+}
+/* Líneas de descuento, confirming y tarjetas: límite − dispuesto = disponible.
+   En las de confirming el dispuesto lo calcula el panel con los confirmings apuntados; en las demás, el último anotado */
 function creditCardHtml() {
   const lines = creditLines(), typeLabel = t => CREDIT_TYPES.find(x => x.value === t)?.label || t;
-  const rows = lines.map(b => { const lb = state.bankBalances.filter(x => x.bankId === b.id && x.date).sort((p, q) => p.date < q.date ? 1 : -1)[0]; const lim = num(b.limit), disp = lb ? num(lb.amount) : null; return { b, lb, lim, disp, libre: disp === null ? null : lim - disp }; });
+  const rows = lines.map(b => { const lb = state.bankBalances.filter(x => x.bankId === b.id && x.date).sort((p, q) => p.date < q.date ? 1 : -1)[0]; const lim = num(b.limit), code = b.type === 'confirming' ? cfMnemo(b) : '';
+    if (code && cfEffects().some(p => p.confirmingLine === code)) { const disp = cfUsed(code); return { b, lb: { date: todayISO() }, lim, disp, libre: lim - disp, calc: true }; }
+    const disp = lb ? num(lb.amount) : null; return { b, lb, lim, disp, libre: disp === null ? null : lim - disp }; });
   const tot = k => rows.reduce((s, r) => s + (r[k] || 0), 0);
   return `<div class="card"><div class="card-head"><h2>Líneas de descuento, confirming y tarjetas</h2><button class="btn btn-sm" id="addCredit">+ Línea o tarjeta</button></div>
     <div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Tipo</th><th style="text-align:right">Límite</th><th style="text-align:right">Dispuesto</th><th style="text-align:right">Disponible</th><th>Uso</th><th></th></tr></thead><tbody>
@@ -2778,7 +2866,7 @@ function creditCardHtml() {
       ${rows.map(r => { const pctUso = r.lim > 0 && r.disp !== null ? Math.min(100, Math.max(0, r.disp / r.lim * 100)) : null; return `<tr>
         <td>${escapeHtml(r.b.name)}${r.b.expiry ? ` <span class="muted">· vence ${fmtDate(r.b.expiry)}</span>` : ''}</td><td class="muted">${typeLabel(r.b.type)}</td>
         <td class="num">${r.lim ? fmtMoney(r.lim) : '<span class="muted">Sin límite</span>'}</td>
-        <td class="num">${r.disp === null ? '<span class="muted">Sin anotar</span>' : fmtMoney(r.disp) + ` <span class="muted">(${fmtDate(r.lb.date)})</span>`}</td>
+        <td class="num">${r.disp === null ? '<span class="muted">Sin anotar</span>' : fmtMoney(r.disp) + ` <span class="muted">(${r.calc ? 'calculado hoy' : fmtDate(r.lb.date)})</span>`}</td>
         <td class="num" style="${r.libre === null ? '' : signStyle(r.libre)}">${r.libre === null ? '—' : fmtMoney(r.libre)}</td>
         <td style="min-width:90px">${pctUso === null ? '' : `<div style="height:8px;background:var(--surface-2);border-radius:4px;overflow:hidden" title="${Math.round(pctUso)} % usado"><div style="height:100%;width:${pctUso}%;background:${pctUso > 85 ? 'var(--expense)' : pctUso > 60 ? 'var(--warn)' : 'var(--income)'}"></div></div>`}</td>
         <td><button class="btn btn-sm" data-bal="${r.b.id}">Anotar dispuesto</button> <button class="btn btn-sm" data-bedit="${r.b.id}">Editar</button></td></tr>`; }).join('')}
@@ -2817,6 +2905,7 @@ function renderBanks() {
       </tbody></table></div>
       <div class="muted" style="margin-top:6px">Las transferencias (cobradas y pagadas) y los gastos sin banco indicado se asignan al banco principal. El saldo que anotas es siempre el que marca la cuenta en esa fecha.</div></div>
     ${creditCardHtml()}
+    ${confirmingCardHtml()}
     <div class="card"><h2>Remesas</h2><div class="table-wrap"><table>
       <thead><tr><th>Fecha</th><th>Banco</th><th>Efectos</th><th>Importe total</th><th>Estado</th></tr></thead><tbody>
         ${rems.length === 0 ? '<tr><td colspan="5" class="empty">Todavía no hay remesas. Se crean en la hoja Efectos y remesas, con «Remesar seleccionados».</td></tr>' : ''}
@@ -2864,6 +2953,7 @@ function renderBanks() {
   document.querySelectorAll('[data-bal]').forEach(b => b.onclick = () => openEntityModal('bankBalance', null, { bankId: b.dataset.bal, date: todayISO() }));
   const addCr = document.getElementById('addCredit'); if (addCr) addCr.onclick = () => openEntityModal('bankAccount', null, { type: 'descuento' });
   document.querySelectorAll('[data-bedit]').forEach(b => b.onclick = () => openEntityModal('bankAccount', b.dataset.bedit));
+  bindConfirmingCard();
   document.querySelectorAll('[data-hist]').forEach(b => b.onclick = () => { banksOpen.has(b.dataset.hist) ? banksOpen.delete(b.dataset.hist) : banksOpen.add(b.dataset.hist); renderBanks(); });
   document.querySelectorAll('[data-balid]').forEach(d => d.onclick = () => openEntityModal('bankBalance', d.dataset.balid));
   document.querySelectorAll('[data-rem]').forEach(tr => tr.onclick = () => { const k = tr.dataset.rem; remOpen.has(k) ? remOpen.delete(k) : remOpen.add(k); renderBanks(); });
